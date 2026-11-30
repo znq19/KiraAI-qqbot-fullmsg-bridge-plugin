@@ -159,8 +159,11 @@ def main():
 
     # 渲染链路证据
     ki = (CORE / "core/plugin/builtin_plugins/kira-ai/main.py").read_text(encoding="utf-8")
-    check("★ 核心确实把 message_id 无条件渲染进提示词（空串会显示为空）",
-          "[message_id: {str(msg.message_id)}]" in ki)
+    # Accept both the historical `{str(msg.message_id)}` and the current
+    # `{msg.message_id!s}` spelling; the invariant is "rendered unconditionally".
+    _renders_id = re.search(
+        r"\[message_id: \{[^}]*msg\.message_id[^}]*\}\]", ki) is not None
+    check("★ 核心确实把 message_id 无条件渲染进提示词（空串会显示为空）", _renders_id)
     mm2 = (CORE / "core/message_manager.py").read_text(encoding="utf-8")
     # ★ 2026-10-12（rc1 对账）：上游已不再写空串 ⇒ 这条从"断言核心行为"改为
     #   "信息提示 + 断言**我们自己的不变量**"（我们始终用非空占位，与核心怎么写无关）。

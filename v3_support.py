@@ -57,6 +57,7 @@ class V3Enhancer:
         #   否则"群里学到的名字"和"私聊要读的名字"会落在两个 bucket 里，
         #   跨场景共享就静默失效了。
         self._adapter = adapter                        # ★ 供「输入中提前发」用
+        self._im = im                                  # ★ 引用索引 / 自引用判据用
         self._adapter_name = str(
             getattr(getattr(adapter, "info", None), "name", "") or name
         )
@@ -353,6 +354,10 @@ class V3Enhancer:
             if isinstance(mentions, list):
                 for item in mentions:
                     if _field(item, "is_you") is True:
+                        # ``is_you`` is the only platform field that tells us which
+                        # mention is *this* bot — essential in groups that also
+                        # contain other official bots.
+                        self._learn_self(item, message, is_group)
                         continue
                     uid = (_field(item, "member_openid") or _field(item, "user_openid")
                            or _field(item, "id"))
@@ -378,12 +383,64 @@ class V3Enhancer:
                 "（KiraAI 3.0 原实现只认 author.username，而私聊该字段恒为空 ⇒ 显示 hex）"
             )
 
-    def _quoted_is_self(self, message: Any, is_group: bool, target_id: str) -> bool:
-        """读**原始 payload** 判断"被引用的是不是机器人自己"。
+    def _learn_self(self, item: Any, message: Any, is_group: bool) -> None:
+        """Remember the bot's own openids/name from an ``is_you`` mention."""
+        try:
+            ids = [
+                str(item.get(key))
+                for key in ("id", "member_openid", "user_openid")
+                if item.get(key)
+            ]
+            name = str(_field(item, "username") or "").strip() or None
+            target = str(_field(message, "group_openid", "") or "") if is_group else ""
+            if not target:
+                author = _field(message, "author") or {}
+                target = str(
+                    _field(author, "user_openid") or _field(author, "id") or ""
+                )
+            if not target:
+                return
+            self.plugin.remember_self_identity(
+                target,
+                openid=ids[0] if ids else None,
+                name=name,
+                ids=ids,
+                adapter_name=self._adapter_name,
+            )
+            self.plugin.remember_robot_name(self._adapter_name, name)
+            store = getattr(self.plugin, "identities", None)
+            if store is not None:
+                for uid in ids:
+                    try:
+                        store.mark_self(self._adapter_name, uid)
+                    except Exception:
+                        pass
+                if name and ids:
+                    try:
+                        store.remember(self._adapter_name, "self", ids[0], name)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
-        payload 结构（官方《群消息（全量模式）》）：
-        `message_type=103` ⇒ `msg_elements[0].author{id, username, bot}`。
-        平台直接给了作者，不需要额外请求。
+    def _quoted_is_self(self, message: Any, is_group: bool, target_id: str) -> bool:
+        """Decide whether the quoted message was sent by **this** bot.
+
+        Evidence is platform facts only — the text is never matched, because
+        users quoting each other's repeated lines (复读) is common:
+
+        1. ``msg_elements[0].msg_idx`` — the authoritative ref index of the quoted
+           message. Only refs created by our own adapter can match, which makes it
+           safe when several official bots share one group. The table is in memory,
+           so after a process restart this step simply misses.
+        2. The quoted author (``msg_elements[0].author``). When the author is
+           present it is authoritative in both directions: a different bot or any
+           human is a hard "no", matching ids or names is a "yes". Self ids are
+           persisted, so this step still works after a restart.
+
+        With neither evidence we stay silent.
+        The previous implementation treated *any* bot author as "me", which is
+        wrong in groups that contain more than one official bot.
         """
         try:
             mtype = int(_field(message, "message_type", 0) or 0)
@@ -395,20 +452,75 @@ class V3Enhancer:
         if not isinstance(elements, list) or not elements:
             return False
         first = elements[0]
-        author = _field(first, "author")
-        if not isinstance(author, dict):
-            return False
-        if author.get("bot") is not True:
-            return False
 
-        # 机器人自己的 openid / 昵称（plugin 侧维护）
-        ident = self.plugin.self_identity_for(target_id)
-        oid = author.get("id") or author.get("member_openid")
-        if ident.get("openid") and oid and str(oid) == str(ident["openid"]):
+        # 1) Platform ref index (authoritative, and inherently self-scoped).
+        if self._ref_is_ours(is_group, target_id, _field(first, "msg_idx")):
             return True
-        robot_name = ident.get("name")
-        if robot_name and str(author.get("username") or "") == str(robot_name):
+
+        # 2) Quoted author.
+        verdict = self._author_verdict(_field(first, "author"), target_id)
+        if verdict is not None:
+            return verdict
+
+        # No provable owner: stay silent. Matching on the text alone would wake
+        # the bot whenever users quote each other's repeated lines (复读).
+        return False
+
+    def _ref_is_ours(self, is_group: bool, target_id: str, ref_idx: Any) -> bool:
+        """True when *ref_idx* belongs to a message this adapter sent."""
+        ref = str(ref_idx or "").strip()
+        if not ref:
+            return False
+        adapter = getattr(self, "_adapter", None)
+        try:
+            if adapter is not None and self.plugin.sent_ref_known(
+                adapter, target_id, is_group, ref
+            ):
+                return True
+        except Exception:
+            pass
+        # Fallback: the core keeps the same mapping; scan it only when the
+        # plugin-side index missed (e.g. a message sent while we were disabled).
+        im = getattr(self, "_im", None)
+        refs = getattr(im, "_message_references", None)
+        sent = getattr(im, "_sent_message_ids", None)
+        if isinstance(refs, dict) and isinstance(sent, set):
+            for (group, target, raw_id), value in refs.items():
+                if group == is_group and target == target_id and value == ref:
+                    return (group, target, raw_id) in sent
+        return False
+
+    def _author_verdict(self, author: Any, target_id: str) -> bool | None:
+        """True/False when the quoted author is conclusive, None when unknown."""
+        if not isinstance(author, dict):
+            return None
+        oid = str(
+            author.get("id")
+            or author.get("member_openid")
+            or author.get("user_openid")
+            or ""
+        )
+        name = str(author.get("username") or "").strip()
+        is_bot = author.get("bot")
+        self_ids = self.plugin.self_ids_for(
+            target_id, getattr(self, "_adapter_name", "") or ""
+        )
+        self_names = self.plugin.self_names_for(
+            target_id, getattr(self, "_adapter_name", "") or ""
+        )
+
+        if oid and self_ids:
+            return oid in self_ids
+        if is_bot is True:
+            # Another official bot is just as much a "bot": only claim it when the
+            # nickname matches ours, otherwise stay silent.
+            if name and self_names:
+                return name in self_names
+            return False
+        if is_bot is False:
+            return bool(name and self_names and name in self_names)
+        if name and self_names and name in self_names:
             return True
-        # 实在认不出：只要是 bot 且内容来自被引用消息，也认为是"引用机器人"
-        # —— 群里只有机器人是 bot（官方 msg_elements 里 bot=true 的都是机器人）。
-        return not robot_name and not ident.get("openid") and bool(oid)
+        return None
+
+
