@@ -1,4 +1,4 @@
-# KiraAI-qqbot-fullmsg-bridge-plugin/QQ官方bot增强 v1.6.49
+# KiraAI-qqbot-fullmsg-bridge-plugin/QQ官方bot增强 v1.6.50
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI-qqbot-fullmsg-bridge-plugin)
 
@@ -598,6 +598,52 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 2. 直接看插件目录里的 `manifest.json` 的 `version` 字段。
 
 ## 更新日志
+
+<details open>
+<summary><b>v1.6.50</b> — 引用机器人能唤醒（含重启/多 bot 同群）+ 引用回复的 @ 可单独降级</summary>
+
+### 1. 引用机器人 = 唤醒：改用平台权威字段
+
+QQ 的引用消息（`message_type=103`）把**被引用消息的引用键**放在 `msg_elements[0].msg_idx`，
+腾讯官方 SDK 明确它**优先于** `message_scene.ext.ref_msg_idx`。3.x 核心只读后者，拿不到就是
+`Reply("")` ⇒ 判不出「这是在回我」⇒ 不唤醒。
+
+现在插件按 `msg_idx` 反查（只认**自己发出去**的引用键），再补一层平台事实兜底：
+被引用作者 `author.bot + 自己的 openid/昵称`。
+
+**不做正文猜测。** 群聊/私聊里"复读"太常见，只按文本相同就唤醒会误叫；平台给不出
+可证明的归属（既没有我们的引用键、也没有作者）时，宁可这一轮不醒。
+
+### 2. 多官方 bot 同群：不再"见 bot 就认"
+
+旧实现有一条危险兜底：认不出自己时，**任何 `bot=true` 的作者都当成自己** —— 一个群里有
+两个官方 bot 时，引用对方也会把我们的模型叫醒。现在：
+
+* 作者在场时**以作者为准**：id 不是自己 / 是真人 ⇒ 直接否；
+* 作者缺失时只认**我们的引用键**，没有就保持沉默（绝不按正文猜）；
+* 自己的 openid 从 `mentions[].is_you` 学习（多种 id 形态都记），并**落盘**，重启后仍成立。
+
+### 3. `at_mode` / `reply_at_mode`：@ 可以按需降级成纯文本
+
+有些 QQ 客户端版本会把「markdown + 原生 @」的正文**重复画一遍**（引用的 @ 尤其常见）。
+新增两个配置（默认都是 native，保持原行为）：
+
+| 配置 | 取值 | 说明 |
+|---|---|---|
+| `at_mode` | native / text | 全局：真 @ / 降级为「@昵称」纯文本 |
+| `reply_at_mode` | inherit / native / text | **只控制引用回复那条消息**里的 @，默认跟随全局 |
+
+`text` 模式下不再产生任何平台 @ 标记，消息按普通文本发出，正文不会重复。
+
+### 4. 顺带修掉的真 bug
+
+* `_patch_text_content` 只挂 `adapter._text_content`，而 3.x 该方法在**能力对象**上 ⇒ 整段补丁在
+  3.x 静默失效，`at_markup_style` 实际是死配置。现在两个落点都探测。
+* 主动消息（proactive）只登记了展示 id、没写 `ref_idx` ⇒ 被引用时永远认不出；已补。
+
+### 验证
+
+`tests/test_at_quote.py` 23/23；`tests/test_bridge.py` 174/174；`tests/smoke_v3.py` 39/39。
 
 <details open>
 <summary><b>v1.6.49</b> — 兼容 3.0 GA 弃用面（事件构造改双世代探测）</summary>

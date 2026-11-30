@@ -345,6 +345,44 @@ def strip_at_markup(text: str) -> str:
         return text
     return OUTGOING_AT_MARKUP_RE.sub("", text)
 
+def render_plain_at(text: str, name_of) -> tuple[str, bool]:
+    """把正文里的 @ 标记降级成 ``@昵称`` 纯文本（at_mode=text）。
+
+    ``name_of(pid)`` 由调用方提供（查通讯录 / 昵称缓存）。返回 ``(新文本, 是否改动)``。
+    """
+    if not text or (
+        "<@" not in text and "qqbot-at-user" not in text and "qqbot-at-all" not in text
+    ):
+        return text, False
+    changed = False
+
+    def _sub(m):
+        nonlocal changed
+        pid = m.group(1) or m.group(2) or ""
+        changed = True
+        if not pid:
+            return m.group(0)
+        try:
+            name = name_of(pid)
+        except Exception:
+            name = ""
+        return "@" + (str(name).strip() if name else "群友")
+
+    fixed = OUTGOING_AT_MARKUP_RE.sub(_sub, text)
+    fixed = re.sub(r"<qqbot-at-all\s*/?>|<@all>", "@全体成员", fixed)
+    return fixed, changed or fixed != text
+
+def at_mode_for(is_quote_reply: bool, at_mode: str, reply_at_mode: str) -> str:
+    """Resolve the At rendering mode for one message.
+
+    ``reply_at_mode`` only overrides explicit quote replies; everything else
+    follows the global ``at_mode``.
+    """
+    mode = at_mode if at_mode in ("native", "text") else "native"
+    if is_quote_reply and reply_at_mode in ("native", "text"):
+        return reply_at_mode
+    return mode
+
 
 def _match_at_id(match) -> str:
     """两种形态取其中之一。"""

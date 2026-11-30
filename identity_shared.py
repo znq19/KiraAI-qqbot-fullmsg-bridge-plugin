@@ -223,6 +223,20 @@ class IdentityStore:
         """这个 uid 是不是机器人自己（由 mentions 的 is_you 学到）。"""
         return self._key(adapter, str(uid)) in self._selfs
 
+    def mark_self(self, adapter: str, uid: str) -> None:
+        """Mark *uid* as one of the bot's own openids (from ``is_you`` mentions)."""
+        if not uid:
+            return
+        key = self._key(adapter, str(uid))
+        if key not in self._selfs:
+            self._selfs.add(key)
+            self._dirty = True
+
+    def self_ids(self, adapter: str) -> set:
+        """Every uid this adapter marked as the bot itself."""
+        prefix = str(adapter) + "|"
+        return {key[len(prefix):] for key in self._selfs if key.startswith(prefix)}
+
     def role_of(self, adapter: str, uid: str, group_id: str = "") -> str:
         """取群内角色的中文说法；没记过返回空串。
 

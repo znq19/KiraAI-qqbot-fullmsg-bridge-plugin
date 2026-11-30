@@ -187,8 +187,12 @@ def main():
     if acc and acc.is_file():
         a = acc.read_text(encoding="utf-8")
         check("★ 它拦的是 send_xml_messages", "send_xml_messages" in a)
+        # The invariant is "early-sent results come first". The 2026-11
+        # accelerator moved that merge into its add_message_ids hook:
+        #     combined = list(early) + list(message_results)
         check("★ 它把抢发结果放在返回序列**最前面**",
-              "return (early + list(rest or []))" in a)
+              "return (early + list(rest or []))" in a
+              or "combined = list(early) + list(message_results)" in a, "")
         check("★ 它的注释里明确提到「位置错位」这个风险",
               "错位" in a)
     else:

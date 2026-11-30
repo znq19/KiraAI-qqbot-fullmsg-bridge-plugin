@@ -263,7 +263,8 @@ async def main():
 
     # ---------- 5. 引用唤醒补洞 ----------
     print("\n[5] 引用机器人 = 被唤醒（重启后仍成立）")
-    plugin.remember_self_identity("G1", "BOTOPENID", "香里")
+    plugin.remember_self_identity("G1", "BOTOPENID", "香里", adapter_name="qqo")
+    await plugin._flush_identities(force=True)   # 模拟进程正常退出前的落盘
     fresh = make_adapter()                       # 模拟重启：全新实例，_sent_message_ids 为空
     plugin2 = make_plugin(fresh)
     await plugin2._tick(report=False)

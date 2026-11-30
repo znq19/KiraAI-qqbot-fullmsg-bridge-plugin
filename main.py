@@ -154,11 +154,13 @@ from qqbot_bridge import (
     detach_client_handler,
     drop_live_parser,
     at_user_markup,
+    at_mode_for,
     collect_self_identity,
     describe_member_event,
     extract_msg_idx,
     extract_sent_ref_idx,
     normalize_outgoing_markup,
+    render_plain_at,
     strip_at_markup,
     inject_live_parser,
     install_class_parser,
@@ -436,6 +438,7 @@ def _identity_path():
             return None
 
 
+
 def _find_kirai_plugin(plugin_mgr: Any):
     """从插件注册表里找到 **内置 kira-ai 插件实例**（找不到返回 None）。
 
@@ -608,6 +611,21 @@ class QQOfficialGroupBridge(BasePlugin):
         self.send_at_mention = bool(basic.get("send_at_mention", True))
         self.enhance_rich = bool(basic.get("enhance_rich_content", True))
         self.at_markup_style = str(basic.get("at_markup_style", "legacy") or "legacy").lower()
+        #: 发出的 @ 形态：native = 平台原生 @（可点击），text = 降级成 "@昵称" 纯文本。
+        #: 默认 native（保持既有行为）；QQ 客户端在部分版本会把「markdown + 原生 @」的正文
+        #: 重复渲染一遍，改成 text 即可规避（见 README v1.6.50）。
+        _at_mode = str(basic.get("at_mode", "native") or "native").strip().lower()
+        if _at_mode not in ("native", "text"):
+            _at_mode = "native"
+        if not self.send_at_mention:
+            _at_mode = "text"          # 兼容旧配置：send_at_mention=关 等价于纯文本 @
+        self.at_mode = _at_mode
+        #: 引用回复（消息链里带 Reply）时的 @ 单独控制：
+        #: inherit = 跟随 at_mode（默认）；native = 真 @；text = 降级纯文本。
+        _reply_at_mode = str(basic.get("reply_at_mode", "inherit") or "inherit").strip().lower()
+        if _reply_at_mode not in ("inherit", "native", "text"):
+            _reply_at_mode = "inherit"
+        self.reply_at_mode = _reply_at_mode
         self.at_markdown = bool(basic.get("at_markdown", True))
         self.pinned_self_openid = str(basic.get("self_openid", "") or "").strip()
         # ---- 新增：群名 / markdown / 键盘 / 互动 / 群管理工具（默认全开） ----
@@ -824,6 +842,8 @@ class QQOfficialGroupBridge(BasePlugin):
         self._text_originals: dict = {}
         #: 每个适配器实例 → 机器人自己的身份（OpenID / 昵称）
         self._self_ident = {}
+        #: 机器人自己的昵称（adapter → 最新昵称；用于区分同群的其他官方 bot）
+        self._robot_names: dict = {}
         self._self_logged = set()
         self._at_sample_logged = False
         self._rich_logged = set()
@@ -1657,8 +1677,14 @@ class QQOfficialGroupBridge(BasePlugin):
                 changed.append(f"{name}._send_message")
             text_orig = self._text_originals.pop(name, None)
             if text_orig is not None:
-                adapter._text_content = text_orig
-                changed.append(f"{name}._text_content")
+                for holder in (text_orig if isinstance(text_orig, list) else [adapter]):
+                    original = getattr(holder, "_qqbot_bridge_text_orig", None)
+                    if callable(original):
+                        try:
+                            holder._text_content = original
+                            changed.append(f"{name}.{type(holder).__name__}._text_content")
+                        except Exception:
+                            pass
             # 发送增强（api 层）
             for api, method_name, orig in self._api_patched.pop(name, []):
                 try:
@@ -1861,17 +1887,133 @@ class QQOfficialGroupBridge(BasePlugin):
     # ------------------------------------------------------------------ #
     # 机器人身份 / 引用索引（供 3.0 判据与引用注入用）
     # ------------------------------------------------------------------ #
-    def self_identity_for(self, target_id: str) -> dict:
-        return self._self_ident_by_target.get(str(target_id), {}) or {}
+    def _self_key(self, target_id: str, adapter_name: str | None = None) -> str:
+        """Conversation key for the bot's own identity (adapter-scoped)."""
+        target = str(target_id or "")
+        adapter = str(adapter_name or "")
+        return f"{adapter}|{target}" if adapter else target
 
-    def remember_self_identity(self, target_id: str, openid=None, name=None) -> None:
+    def self_identity_for(self, target_id: str, adapter_name: str | None = None) -> dict:
+        key = self._self_key(target_id, adapter_name)
+        item = self._self_ident_by_target.get(key)
+        if item is None and adapter_name:
+            # Backward compatibility with the previous (adapter-less) format.
+            item = self._self_ident_by_target.get(str(target_id))
+        return item or {}
+
+    def remember_robot_name(self, adapter_name: str, name=None) -> None:
+        """Refresh the bot's own nickname (renames are common; latest wins)."""
+        if not adapter_name or not name:
+            return
+        text = str(name).strip()
+        if text:
+            self._robot_names[str(adapter_name)] = text
+
+    def remember_self_identity(self, target_id: str, openid=None, name=None,
+                              ids=None, adapter_name: str | None = None) -> None:
+        """Remember the bot's own identities for one conversation.
+
+        ``name`` is **refreshed** on every call (bot renames are common); only the
+        two most recent nicknames are kept so a stale name cannot keep matching.
+        ``ids`` carries every openid flavour seen in ``is_you`` mentions
+        (id / member_openid / user_openid).
+        """
         if not target_id:
             return
-        item = self._self_ident_by_target.setdefault(str(target_id), {})
+        key = self._self_key(target_id, adapter_name)
+        item = self._self_ident_by_target.setdefault(key, {})
+        changed = False
         if openid and not item.get("openid"):
             item["openid"] = str(openid)
-        if name and not item.get("name"):
-            item["name"] = str(name)
+            changed = True
+        text_name = str(name).strip() if name else ""
+        if text_name and item.get("name") != text_name:
+            item["name"] = text_name          # latest wins
+            changed = True
+        bucket = item.setdefault("ids", [])
+        for value in ids or ():
+            text = str(value or "").strip()
+            if text and text not in bucket:
+                bucket.append(text)
+                changed = True
+        while len(bucket) > 6:
+            bucket.pop(0)
+            changed = True
+        names = item.setdefault("names", [])
+        if text_name:
+            previous = [n for n in names if n != text_name]
+            updated = ([text_name] + previous)[:2]
+            if updated != names:
+                item["names"] = updated
+                changed = True
+        while len(self._self_ident_by_target) > 500:
+            self._self_ident_by_target.pop(next(iter(self._self_ident_by_target)))
+            changed = True
+        # Keep the current conversation as the newest entry (it may have been the
+        # oldest one and just evicted by the cap above).
+        self._self_ident_by_target[key] = item
+        # Persist through IdentityStore: it only marks itself dirty and the
+        # periodic tick flushes it with asyncio.to_thread (never on this path).
+        if changed and adapter_name:
+            store = getattr(self, "identities", None)
+            if store is not None:
+                try:
+                    for uid in bucket:
+                        store.mark_self(adapter_name, uid)
+                    if openid:
+                        store.mark_self(adapter_name, str(openid))
+                    primary = str(openid or (bucket[0] if bucket else ""))
+                    if text_name and primary:
+                        store.remember(adapter_name, "self", primary, text_name)
+                except Exception:
+                    pass
+        return
+
+    def self_ids_for(self, target_id: str, adapter_name: str | None = None) -> set:
+        """Every openid that is known to belong to this bot in this conversation."""
+        item = self.self_identity_for(target_id, adapter_name)
+        ids = {str(value) for value in (item.get("ids") or []) if value}
+        if item.get("openid"):
+            ids.add(str(item["openid"]))
+        if self.pinned_self_openid:
+            ids.add(str(self.pinned_self_openid))
+        if adapter_name:
+            ident = (self._self_ident or {}).get(adapter_name)
+            if getattr(ident, "openid", None):
+                ids.add(str(ident.openid))
+            try:
+                ids.update(str(uid) for uid in self.identities.self_ids(adapter_name))
+            except Exception:
+                pass
+        return ids
+
+    def self_names_for(self, target_id: str, adapter_name: str | None = None) -> set:
+        """Every nickname that is known to belong to this bot (latest first, max 2)."""
+        item = self.self_identity_for(target_id, adapter_name)
+        names = {str(value).strip() for value in (item.get("names") or []) if value}
+        if item.get("name"):
+            names.add(str(item["name"]).strip())
+        if adapter_name:
+            ident = (self._self_ident or {}).get(adapter_name)
+            if getattr(ident, "name", None):
+                names.add(str(ident.name).strip())
+            live = (self._robot_names or {}).get(adapter_name)
+            if live:
+                names.add(str(live).strip())
+        names.discard("")
+        names.discard(str(target_id))
+        return names
+
+    def sent_ref_known(self, adapter, target_id: str, is_group: bool, ref_idx: str) -> bool:
+        """True when *ref_idx* is the platform ref index of a message **we** sent."""
+        ref = str(ref_idx or "").strip()
+        if not ref:
+            return False
+        sid = f"{getattr(getattr(adapter, 'info', None), 'name', '?')}:{'gm' if is_group else 'dm'}:{target_id}"
+        table = getattr(adapter, "_qqbot_bridge_sent_refs", None)
+        if isinstance(table, dict) and (sid, ref) in table:
+            return True
+        return False
 
     def remember_sent_ref(self, adapter, target_id: str, sent_id: str,
                           ref_idx: str, is_group: bool) -> None:
@@ -1882,6 +2024,20 @@ class QQOfficialGroupBridge(BasePlugin):
             return
         sid = f"{getattr(adapter.info, 'name', '?')}:{'gm' if is_group else 'dm'}:{target_id}"
         self._remember_ref(adapter, sid, display, ref_idx)
+        # Reverse index: ref index -> sent message, used to recognise quotes of
+        # our own messages even when the platform omits msg_elements[0].msg_idx
+        # author data. Only messages we actually sent can land here, so a quote
+        # of another bot can never match.
+        try:
+            table = getattr(adapter, "_qqbot_bridge_sent_refs", None)
+            if table is None:
+                table = OrderedDict()
+                adapter._qqbot_bridge_sent_refs = table
+            table[(sid, str(ref_idx))] = display
+            while len(table) > 1024:
+                table.popitem(last=False)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ #
     # 合成事件（互动回调 / 成员进出）
@@ -2084,6 +2240,13 @@ class QQOfficialGroupBridge(BasePlugin):
         profile = detect_profile(adapter)
         if profile.is_known:
             self.profiles[name] = profile
+        # Remember the bot's own nickname (used to tell our messages apart from
+        # other official bots in the same group).
+        try:
+            _, _robot_name = collect_self_identity(client)
+            self.remember_robot_name(str(name), _robot_name)
+        except Exception:
+            pass
         conn = getattr(client, "_connection", None)
         state = getattr(conn, "state", None)
 
@@ -2364,7 +2527,8 @@ class QQOfficialGroupBridge(BasePlugin):
         try:
             if is_group and ident.openid:
                 self.remember_self_identity(
-                    str(body.get("group_openid") or ""), ident.openid, ident.name
+                    str(body.get("group_openid") or ""), ident.openid, ident.name,
+                    adapter_name=name,
                 )
         except Exception:
             pass
@@ -4398,65 +4562,169 @@ class QQOfficialGroupBridge(BasePlugin):
             pass
 
     def _patch_text_content(self, adapter) -> None:
-        """把发出的 @ 渲染成平台认的标记（`<qqbot-at-user id="..." />`）。
+        """Render outgoing ``At`` elements for the platform (KiraAI 2.x / 3.x).
 
-        KiraAI 原实现是 ``f"@{element.nickname or element.pid}"`` —— 那只是**纯文本**，
-        QQ 不会渲染成真正的提及（用户实测：机器人 @ 人，群里显示的是一串 openid 文本）。
-        平台发送侧要的是富文本标记，参考 AstrBot 的同一段实现。
+        Two modes (``at_mode``):
 
-        做法上只接管 At 元素：把它换成等价的 Text，其余元素原样交给原实现，
-        这样框架以后新增元素类型也不会漏处理。
+        * ``native`` — emit the platform mention markup so the client shows a real,
+          clickable @ (``at_markup_style`` picks legacy ``<@id>`` or the documented
+          ``<qqbot-at-user id="…" />``).
+        * ``text`` — degrade every mention to plain ``@nickname`` text. Some QQ
+          clients render a group markdown message that contains a native mention
+          twice (the body is painted once as plain text and once as rich text), so
+          this mode is the opt-out that never triggers it.
+
+        ``_text_content`` lives on the adapter in KiraAI 2.x but on the IM
+        capability in 3.x. Patching only one of them silently disabled the whole
+        feature on 3.x, which is why both holders are probed here.
         """
-        current = getattr(adapter, "_text_content", None)
-        # 关键：如果已经有一层**别的实例**留下的补丁（热重载残留），要能顶掉它 ——
-        # 否则我们会一直沿用旧实例的包装（它的配置/状态可能都是旧的）。
-        original = getattr(adapter, "_qqbot_bridge_text_orig", None)
+        holders: list = []
+        try:
+            cap = self._capability_of(adapter)
+        except Exception:
+            cap = None
+        for holder in (cap, adapter):
+            if holder is not None and all(holder is not seen for seen in holders):
+                holders.append(holder)
+
+        installed = 0
+        for holder in holders:
+            try:
+                if self._install_text_content(holder):
+                    installed += 1
+            except Exception as exc:                       # noqa: BLE001
+                logger.debug(
+                    "[QQBOT-BRIDGE] 安装 _text_content 补丁失败（%s）: %s: %s",
+                    type(holder).__name__, type(exc).__name__, exc,
+                )
+        if installed:
+            self._text_originals[getattr(adapter.info, "name", "?")] = holders
+        else:
+            logger.warning(
+                "[QQBOT-BRIDGE] %s: 未找到可挂载的 _text_content（3.x 应在能力对象上）——"
+                " @ 渲染保持核心默认；请把本条日志反馈给插件作者",
+                getattr(adapter.info, "name", "?"),
+            )
+
+    def _install_text_content(self, holder) -> bool:
+        """Install the At renderer on one holder (idempotent)."""
+        current = getattr(holder, "_text_content", None)
+        if not callable(current):
+            return False
+        # Take over any wrapper left behind by a previous plugin instance.
+        original = getattr(holder, "_qqbot_bridge_text_orig", None)
         if original is None:
             if getattr(current, "_kira_bridge_at", False):
                 original = getattr(current, "_kira_bridge_orig", None) or current
                 logger.warning(
-                    "[QQBOT-BRIDGE] 检测到 adapter 上已存在 @ 补丁层（多为热重载残留），已接管"
+                    "[QQBOT-BRIDGE] 检测到 %s 上已存在 @ 补丁层（多为热重载残留），已接管",
+                    type(holder).__name__,
                 )
             else:
                 original = current
         if not callable(original):
-            return
-        adapter._qqbot_bridge_text_orig = original
+            return False
+        holder._qqbot_bridge_text_orig = original
 
         style = self.at_markup_style
+        bridge = self
 
         def _text_content(send_message_obj):
-            rewritten = []
-            for element in send_message_obj:
-                if isinstance(element, At):
-                    pid = str(getattr(element, "pid", "") or "")
-                    if pid and pid != "all" and pid.isalnum():
-                        rewritten.append(Text(at_user_markup(pid, style)))
-                    else:
-                        name = getattr(element, "nickname", None) or pid or "全体成员"
-                        rewritten.append(Text("@" + name))
-                elif isinstance(element, Text) and getattr(element, "text", ""):
-                    # 模型自己写进正文的 @ 标记 —— 它是普通字符串，会被原样发成文本
-                    fixed, did = normalize_outgoing_markup(element.text, style)
-                    if did:
-                        if not self._llm_markup_logged:
-                            self._llm_markup_logged = True
-                            logger.info(
-                                "[QQBOT-BRIDGE] 正文里出现了模型自己写的 @ 标记 —— 已按 "
-                                "at_markup_style=%s 归一化（这就是「@ 显示成一串文本」的常见来源）",
-                                style,
-                            )
-                        rewritten.append(Text(fixed))
-                    else:
-                        rewritten.append(element)
-                else:
-                    rewritten.append(element)
-            return original(rewritten)
+            if bridge._effective_at_mode(send_message_obj) == "text":
+                return original(bridge._render_plain_at(send_message_obj))
+            return original(bridge._render_native_at(send_message_obj, style))
 
         _text_content._kira_bridge_at = True
         _text_content._kira_bridge_orig = original
-        adapter._text_content = _text_content
-        self._text_originals[getattr(adapter.info, "name", "?")] = original
+        holder._text_content = _text_content
+        return True
+
+    def _effective_at_mode(self, send_message_obj) -> str:
+        """Pick the At rendering mode for this message.
+
+        ``reply_at_mode`` only overrides when the message is an explicit quote
+        reply (the chain carries a ``Reply`` element); every other message keeps
+        following the global ``at_mode``.
+        """
+        try:
+            is_quote = any(isinstance(element, Reply) for element in send_message_obj)
+        except Exception:
+            is_quote = False
+        return at_mode_for(is_quote, self.at_mode,
+                           getattr(self, "reply_at_mode", "inherit"))
+
+    def at_display_name(self, pid, fallback=None) -> str:
+        """Best available display name for an openid (never raises)."""
+        pid = str(pid or "")
+        name = str(fallback or "").strip()
+        if name and name != pid:
+            return name
+        try:
+            if self.identities is not None:
+                found = self.identities.lookup_any(pid)
+                if isinstance(found, str) and found.strip():
+                    return found.strip()
+        except Exception:
+            pass
+        return "群友"
+
+    def _render_plain_at(self, send_message_obj) -> list:
+        """Replace At elements / raw markup with plain ``@name`` text."""
+        out = []
+        for element in send_message_obj:
+            if isinstance(element, At):
+                pid = str(getattr(element, "pid", "") or "")
+                if pid == "all":
+                    out.append(Text("@全体成员 "))
+                else:
+                    out.append(Text("@" + self.at_display_name(pid, getattr(element, "nickname", None)) + " "))
+            elif isinstance(element, Text) and getattr(element, "text", ""):
+                fixed, did = render_plain_at(element.text, self.at_display_name)
+                if did:
+                    if not self._llm_markup_logged:
+                        self._llm_markup_logged = True
+                        logger.info(
+                            "[QQBOT-BRIDGE] 正文里的 @ 标记已降级为纯文本 @昵称"
+                            "（at_mode=text：规避 QQ 客户端把含原生 @ 的 markdown 正文画两遍）"
+                        )
+                    out.append(Text(fixed))
+                else:
+                    out.append(element)
+            else:
+                out.append(element)
+        return out
+
+    def _render_native_at(self, send_message_obj, style: str) -> list:
+        """Render At elements as platform mention markup (original behaviour)."""
+        rewritten = []
+        for element in send_message_obj:
+            if isinstance(element, At):
+                pid = str(getattr(element, "pid", "") or "")
+                if pid and pid != "all" and pid.isalnum():
+                    # Keep the trailing space the core's own At branch adds, so the
+                    # rendered text is byte-for-byte what users had before.
+                    rewritten.append(Text(at_user_markup(pid, style) + " "))
+                else:
+                    name = getattr(element, "nickname", None) or pid or "全体成员"
+                    rewritten.append(Text("@" + name))
+            elif isinstance(element, Text) and getattr(element, "text", ""):
+                # Model-written markup is a plain string: normalise it, otherwise it
+                # reaches the group verbatim as a long tag.
+                fixed, did = normalize_outgoing_markup(element.text, style)
+                if did:
+                    if not self._llm_markup_logged:
+                        self._llm_markup_logged = True
+                        logger.info(
+                            "[QQBOT-BRIDGE] 正文里出现了模型自己写的 @ 标记 —— 已按 "
+                            "at_markup_style=%s 归一化（这就是「@ 显示成一串文本」的常见来源）",
+                            style,
+                        )
+                    rewritten.append(Text(fixed))
+                else:
+                    rewritten.append(element)
+            else:
+                rewritten.append(element)
+        return rewritten
 
     def _patch_api_quote(self, adapter, name: str, client) -> None:
         """在 botpy 的发送接口上注入 message_reference。
@@ -4696,6 +4964,18 @@ class QQOfficialGroupBridge(BasePlugin):
                 display_id = remember(bool(is_group), str(target_id), message_id)
             except Exception as exc:
                 logger.debug("[QQBOT-BRIDGE] 登记主动消息 id 失败（忽略）: %s", exc)
+        # ★ The normal send path stores ext_info.ref_idx so a later quote of this
+        #   message can wake the bot; the proactive path must do the same.
+        try:
+            sent_ref = extract_sent_ref_idx(result)
+            refs = self._adapter_attr(adapter, "_message_references")
+            if isinstance(refs, dict) and sent_ref and message_id:
+                refs[(bool(is_group), str(target_id), message_id)] = sent_ref
+            index = self._adapter_attr(adapter, "_reference_message_ids")
+            if isinstance(index, dict) and sent_ref and message_id:
+                index[(bool(is_group), str(target_id), sent_ref)] = message_id
+        except Exception as exc:
+            logger.debug("[QQBOT-BRIDGE] 记录主动消息 ref_idx 失败（忽略）: %s", exc)
         logger.info("[QQBOT-BRIDGE] 主动消息已发送（今日第 %d 条）", self._proactive_count)
         return KiraIMSentResult(message_id=display_id or message_id)
 

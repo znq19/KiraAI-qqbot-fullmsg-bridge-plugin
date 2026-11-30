@@ -226,6 +226,24 @@ class ApiSendPatcher:
             auto_md = content
 
         target_md = md_text or auto_md
+        _at_mode = getattr(self.plugin, "at_mode", "native")
+        _reply_at_mode = getattr(self.plugin, "reply_at_mode", "inherit")
+        if _reply_at_mode in ("native", "text") and kwargs.get("message_reference"):
+            _at_mode = _reply_at_mode
+        if target_md and _at_mode == "text":
+            # at_mode=text: never ship native mention markup inside markdown either.
+            try:
+                from qqbot_bridge import render_plain_at as _render_plain_at
+
+                fixed, changed = _render_plain_at(target_md, self.plugin.at_display_name)
+                if changed:
+                    target_md = fixed
+                    if md_text is not None:
+                        md_text = fixed
+                    if auto_md is not None:
+                        auto_md = fixed
+            except Exception as exc:
+                self.logger.debug("[QQBOT-BRIDGE] markdown 内 @ 降级失败（原样发送）: %s", exc)
         if target_md:
             # ★★★ 图片修复：markdown 里的图片必须是**公网可访问的地址**，
             #   本地路径（data/temp/x.jpg）QQ 根本下不到 ⇒ 会渲染成 alt 文字
@@ -451,6 +469,7 @@ class ApiSendPatcher:
                         pass
         except Exception as exc:
             self.logger.debug("[QQBOT-BRIDGE] 记录已发送消息的 ref_idx 失败: %s", exc)
+
         return result
 
 
