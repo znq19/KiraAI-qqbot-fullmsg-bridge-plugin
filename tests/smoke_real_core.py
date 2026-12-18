@@ -120,8 +120,7 @@ async def main():
     spec = importlib.util.spec_from_file_location(
         "qqbot_bridge_plugin_main", os.path.join(PLUGIN_DIR, "main.py")
     )
-    if PLUGIN_DIR not in sys.path:
-        sys.path.insert(0, PLUGIN_DIR)
+    sys.path.insert(0, PLUGIN_DIR)
     import importlib
     api_send = importlib.import_module("api_send")
     plugin_main = importlib.util.module_from_spec(spec)
