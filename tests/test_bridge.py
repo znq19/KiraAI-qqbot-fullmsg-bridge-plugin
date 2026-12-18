@@ -29,8 +29,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # 本仓库布局：插件文件在仓库根目录；开发目录布局：在 bridge_plugin/ 子目录。
 _ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 PLUGIN_DIR = _ROOT if os.path.exists(os.path.join(_ROOT, "main.py")) else os.path.join(_ROOT, "bridge_plugin")
-if PLUGIN_DIR not in sys.path:
-    sys.path.insert(0, PLUGIN_DIR)
+sys.path.insert(0, PLUGIN_DIR)
 
 import qqbot_bridge as B  # noqa: E402
 

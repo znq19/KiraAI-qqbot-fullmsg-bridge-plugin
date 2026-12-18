@@ -141,10 +141,13 @@ def main():
           "SYNTHETIC_MESSAGE_ID" in main_src
           or 'message_id="system"' in main_src + bridge_src)
 
-    # 对照核心自己的做法
-    pc = (CORE / "core/plugin/plugin_context.py").read_text(encoding="utf-8")
+    # 对照核心自己的做法（3.5.x 起该逻辑迁到 context_mixins/messaging.py）
+    _pc_paths = [CORE / "core/plugin/plugin_context.py",
+                 CORE / "core/plugin/context_mixins/messaging.py"]
+    _pc_text = "\n".join(f.read_text(encoding="utf-8")
+                           for f in _pc_paths if f.is_file())
     check("★ 对照：核心自己用 'system_message'（非空）",
-          'message_id="system_message"' in pc)
+          'message_id="system_message"' in _pc_text)
     # 两版路径可能不同，全仓找一次。
     # 注：3.0 的 OneBot 适配器结构不同，未必出现该字面量 ⇒ 只在 2.x 强行断言，
     # 其它代际只做提示（避免用不适用的标准误判）。
