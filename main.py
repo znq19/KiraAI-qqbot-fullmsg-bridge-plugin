@@ -904,8 +904,6 @@ class QQOfficialGroupBridge(BasePlugin):
         self._media_guards: dict = {}
         #: 声明过 sticker 支持的宿主对象（还原时要用）
         self._sticker_holders: dict = {}
-        #: 群名补拉的串行任务（避免一次排队太多撞接口限流）
-        self._group_prefetch_task = None
         #: 群名补拉日志的节流时间（默认 1 分钟 TTL 后每分钟都会补拉，别刷屏）
         self._group_prefetch_log_at = 0.0
         #: ★ 本实例发起的「请重连」任务 —— terminate 时必须全部取消，
@@ -1264,7 +1262,7 @@ class QQOfficialGroupBridge(BasePlugin):
                                sender_id: str, timeout: float = 0.8) -> None:
         """按钮点击等**合成事件**之前：尽力把"这人是谁、这是哪个群"补全。
 
-        * 群名：交给既有的 `group_names.schedule_fetch`（官方 30 QPM，已做限速）；
+        * 群名：交给既有的 `group_names.schedule_fetch`（官方 30 QPS，已做限速）；
         * 人名：通讯录里没有才去查官方成员详情接口（内邀能力，失败即降级）。
 
         全程 best-effort：任何异常都不影响事件发布（占位兜底）。
@@ -1331,7 +1329,16 @@ class QQOfficialGroupBridge(BasePlugin):
             if name:
                 self.identities.remember(_kname, scope, uid, name)
                 if name != existing:
-                    logger.info("[QQBOT-BRIDGE] 真名已查到/更新：%s（%s）", name, src)
+                    # 日志卫生：改名/更新总记；首次查到的新人最多记 5 条（群成员批量进群不刷屏）
+                    _log_it = existing is not None
+                    if not _log_it and uid not in self._peer_learn_logged \
+                            and len(self._peer_learn_logged) < 5:
+                        self._peer_learn_logged.add(uid)
+                        _log_it = True
+                    if _log_it:
+                        logger.info("[QQBOT-BRIDGE] 真名已查到/更新：%s（%s）", name, src)
+                    else:
+                        logger.debug("[QQBOT-BRIDGE] 真名已查到：%s（%s）", name, src)
         except Exception as exc:              # noqa: BLE001
             logger.debug("[QQBOT-BRIDGE] learn_peer_names 异常（忽略）: %s", exc)
 
@@ -1779,7 +1786,7 @@ class QQOfficialGroupBridge(BasePlugin):
         #   名字永远停在 openid，直到重启/重载（用户实测的疑问）。
         #   现在：每轮巡检（15s）
         #     ① 调 `_prefetch_group_names`（它自带**分批 + 串行 + 失败不再重试**，
-        #        官方群名接口限 30 QPM，安全）；
+        #        官方群名接口限 30 QPS，安全）；
         #     ② 只要期间**学到过新名字**（缓存里的脏标记）⇒ 立刻重跑一次
         #        "会话标题回填"，让 WebUI 会话列表及时变成中文；
         #        仍然只改"标题还是 openid"的会话，用户改过名的一律不碰。
@@ -3791,6 +3798,7 @@ class QQOfficialGroupBridge(BasePlugin):
         #      避免「刚装插件时一次把几十个群全打出去」撞限流。
         todo = [g for g in candidates
                 if not self.group_names.has_failed(name, g)
+                and not self.group_names.is_pending(name, g)
                 and not (self.group_names.lookup(name, g)
                          and not self.group_names.is_stale(name, g))]
         if not todo:
@@ -3801,9 +3809,6 @@ class QQOfficialGroupBridge(BasePlugin):
         except Exception:
             todo.sort()
         batch = todo[: self._PREFETCH_BATCH]
-        if self._group_prefetch_task is not None and not self._group_prefetch_task.done():
-            # 上一批还没跑完：本轮先不排队，交给下一轮（15s 后）
-            return
         pulled = 0
         for gid in batch:
             try:

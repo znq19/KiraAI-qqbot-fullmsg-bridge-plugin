@@ -28,11 +28,11 @@ import time
 from collections import OrderedDict
 from typing import Any, Optional
 
-#: 接口频率限制 30 QPM —— 本地再宽一点，避免并发拉同一个群
+#: 接口频率限制 30 QPS（2026-12 文档）—— 本地串行，避免并发拉同一个群
 _FETCH_TIMEOUT = 8.0
 
-#: 官方群名接口限 **30 QPM**。这里做**本地串行 + 间隔**：
-#: 同一时间只允许 1 个请求在飞，且每个之间至少间隔 `_MIN_GAP` 秒（≈ 100 QPM 上限内）。
+#: 官方群名接口限 **30 QPS**（2026-12 文档）。这里做**本地串行 + 间隔**：
+#: 同一时间只允许 1 个请求在飞，且每个之间至少间隔 `_MIN_GAP` 秒（≈ 20/s 上限内）。
 #: 目的：即使上层一次排队几十个群（如刚装插件时补拉），也只是"慢慢拉完"，
 #: 绝不会撞平台限流被整分钟拒绝。
 _MIN_GAP = 0.05
@@ -108,6 +108,10 @@ class GroupInfoCache:
         self._names.move_to_end(self._key(adapter, group_id))
         return name
 
+    def is_pending(self, adapter: str, group_id: str) -> bool:
+        """该群是否已经有一个在排队/进行中的拉取任务（补拉去重/公平排队用）。"""
+        return self._key(adapter, group_id) in self._pending
+
     def last_updated(self, adapter: str, group_id: str) -> float:
         """上次写入/刷新时间戳（没有记录返回 0.0）——补拉排队用它做公平排序。"""
         item = self._names.get(self._key(adapter, group_id))
@@ -136,7 +140,12 @@ class GroupInfoCache:
             return
         key = self._key(adapter, group_id)
         clean = name.strip()
-        if self._names.get(key, (None, 0))[0] == clean:
+        prev = self._names.get(key)
+        if prev is not None and prev[0] == clean:
+            # ★ 同名刷新也要更新时间戳（TTL 判断用），但不置脏/不回填标题
+            #   —— 否则 1 分钟 TTL 下每次刷新都被当成"没变"，永远 stale ⇒ 每次巡检重复刷。
+            self._names[key] = (clean, time.time())
+            self._names.move_to_end(key)
             return
         self._names[key] = (clean, time.time())
         self._names.move_to_end(key)
@@ -207,7 +216,7 @@ class GroupInfoCache:
                 self._fetch_sem = None
 
         async def _worker():
-            # ★ 速率控制（官方群名接口限 **30 QPM**）：
+            # ★ 速率控制（官方群名接口限 **30 QPS**（2026-12 文档））：
             #   同一时间只允许 1 个在飞；**且只有"确实还有别的在排队"时才留间隔**
             #   （说明这是批量补拉场景）。正常路径（收到一条消息、拉一个群名）
             #   前面没人排队 ⇒ 零延迟，不拖慢任何东西。

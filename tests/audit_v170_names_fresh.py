@@ -275,6 +275,16 @@ async def test_group_name_ttl():
     cache._failed_at["qqo|G2"] = time.time() - 1.0
     check("失败到期后自动允许重试", not cache.has_failed("qqo", "G2"))
 
+    # 同名刷新也要刷新时间戳（否则 1 分钟 TTL 下永远 stale ⇒ 每次巡检重复刷）
+    c4 = GroupInfoCache(path=None, ttl=0.05)
+    c4.remember("qqo", "GD", "同名群")
+    c4._names["qqo|GD"] = ("同名群", time.time() - 10)
+    c4._dirty = False
+    check("同名旧时间戳：stale", c4.is_stale("qqo", "GD"))
+    c4.remember("qqo", "GD", "同名群")
+    check("同名刷新：时间戳更新、不再 stale、不置脏",
+          not c4.is_stale("qqo", "GD") and not c4.dirty)
+
     # 过期 + 刷新失败：旧名仍显示（不退回 openid）
     cache.remember("qqo", "G3", "老三")
     cache._names["qqo|G3"] = ("老三", time.time() - 999)

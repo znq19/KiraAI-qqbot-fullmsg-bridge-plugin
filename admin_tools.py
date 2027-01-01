@@ -1302,6 +1302,9 @@ class GetQQGroupInfoMergedTool(_ApiTool):
             "announces": _flag(self.ctx, "group_announce_enabled", True),
             "bot_state": _flag(self.ctx, "bot_state_enabled", True),
         }
+        # 容错：模型写 include=["all"] 时展开为全部已启用项
+        if any(x == "all" for x in inc):
+            inc = [k for k, v in enabled.items() if v] or ["info"]
         if not inc:
             inc = ["info"] if enabled["info"] else [k for k, v in enabled.items() if v][:1]
         blocks = []
@@ -1407,6 +1410,9 @@ class ManageQQGroupAdminTool(_ApiTool):
                       also_blacklist: bool = False, join_request_id: str = "",
                       cursor: str = "", **kwargs) -> str:
         act = str(action or "").strip().lower()
+        # 兼容旧调用/模型手滑：member_id 当 user_id 用
+        if not user_id and kwargs.get("member_id"):
+            user_id = str(kwargs.get("member_id") or "")
         ids = _norm_ids(member_ids)
         try:
             dur = int(duration)

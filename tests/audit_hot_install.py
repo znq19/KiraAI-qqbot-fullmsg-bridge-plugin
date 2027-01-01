@@ -104,8 +104,8 @@ def main():
           "len(self._pending) - 1 > 0" in gn_src)
     check("★ 补拉分批（单轮最多 20 个，其余留给下一轮）",
           "_PREFETCH_BATCH" in main_src)
-    check("★ 上一批没跑完时本轮不排队（避免堆积）",
-          "_group_prefetch_task" in main_src)
+    check("★ 已在排队的群不重复排队（is_pending 挡，避免堆积）",
+          "is_pending" in main_src and "def is_pending" in gn_src)
 
     # ---------------- 性能：热路径代价 ----------------
     print("\n[1b] 热路径性能（新增代码不能吃 CPU）")
