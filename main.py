@@ -2414,6 +2414,19 @@ class QQOfficialGroupBridge(BasePlugin):
         except Exception:
             pass
 
+    def note_mute_from_http(self, adapter_name: str, group_id: str, detail: str = "") -> None:
+        """HTTP 层看到「机器人被禁言」错误时调用（核心会吞掉错误码，只有这一层看得到原文）。"""
+        try:
+            self.mute.note_failure(str(adapter_name), str(group_id))
+            if not getattr(self, "_mute_fail_logged", False):
+                self._mute_fail_logged = True
+                logger.warning(
+                    "[QQBOT-BRIDGE] 检测到机器人被禁言（%s）—— 已记录状态；"
+                    "下一次 LLM 请求会以非持久提示告诉模型（不额外发消息、不唤醒）",
+                    str(detail or "")[:80])
+        except Exception:
+            pass
+
     def _note_inbound_dm(self, target_id: str) -> None:
         """记录私聊最近一次入站时间（互动召回窗口判定用）。"""
         try:
@@ -2745,7 +2758,8 @@ class QQOfficialGroupBridge(BasePlugin):
                            type(exc).__name__, exc)
         try:
             from media_types import install_http_guard as _install_guard
-            if _install_guard(client, logger, self):
+            _an = str(getattr(getattr(adapter, "info", None), "name", "") or name)
+            if _install_guard(client, logger, self, adapter_name=_an):
                 if not self._media_guards:
                     logger.info(
                         "[QQBOT-BRIDGE] 媒体安全网已就位（HTTP 层）：即便上面的媒体包装失效，"

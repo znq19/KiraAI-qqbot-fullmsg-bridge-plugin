@@ -131,8 +131,13 @@ def _parse_rfc3339(value) -> float:
 
 #: 官方错误码：机器人被禁言 / 群被禁言或机器人被禁言
 MUTE_ERROR_CODES = ("40054002", "850018")
+#: 有些地方（核心把异常转成 `Failed to send ... (ServerError)`）只剩平台原文，
+#: 没有错误码 —— 用文案兜底识别（botpy ServerError 的 str 就是「消息发送失败, 机器人被禁言」）。
+MUTE_ERROR_TEXTS = ("机器人被禁言", "群被禁言", "被禁言")
 
 
 def is_mute_error(err: object) -> bool:
     text = str(err or "")
-    return any(code in text for code in MUTE_ERROR_CODES)
+    if any(code in text for code in MUTE_ERROR_CODES):
+        return True
+    return any(mark in text for mark in MUTE_ERROR_TEXTS)

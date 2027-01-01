@@ -354,6 +354,68 @@ async def test_proactive_extra_fields():
     check("互动召回：HTTP 直发带 is_wakeup", j4.get("is_wakeup") is True, str(j4))
 
 
+
+async def test_mute_from_http_guard():
+    print("\n[8] 禁言感知：核心吞掉错误码时由 HTTP 层识别（ServerError 原文）")
+    from botpy.http import Route
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    _isolate(plugin)
+
+    class Http:
+        def __init__(self):
+            self.mode = "mute"
+
+        async def request(self, route, **kw):
+            if self.mode == "mute":
+                raise RuntimeError("消息发送失败, 机器人被禁言")
+            if self.mode == "muted_group":
+                raise RuntimeError("群被禁言或者机器人被禁言")
+            return {"id": "OK"}
+
+    http = Http()
+    client = SimpleNamespace(api=SimpleNamespace(_http=http))
+    import media_types
+    ok = media_types.install_http_guard(client, None, plugin, adapter_name="qqo")
+    check("HTTP 安全网已安装", ok)
+
+    raised = False
+    try:
+        await http.request(
+            Route("POST", "/v2/groups/{group_openid}/messages", group_openid="G1"),
+            json={"msg_type": 0, "content": "x"})
+    except RuntimeError:
+        raised = True
+    check("真实异常原样上抛（不吞、不重发）", raised)
+    check("HTTP 层识别「机器人被禁言」并记录状态", plugin.mute.is_muted("qqo", "G1"))
+
+    ev = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
+    req = FakeReq()
+    await plugin.on_llm_request(ev, req, S.FakeTagSet())
+    by_name = {getattr(p, "name", ""): p for p in req.user_prompt}
+    check("下一次 LLM 请求注入禁言非持久提示",
+          "qqbot_mute_notice" in by_name
+          and "被禁言" in by_name["qqbot_mute_notice"].content
+          and by_name["qqbot_mute_notice"].persist is False,
+          str(list(by_name)))
+
+    http.mode = "muted_group"
+    try:
+        await http.request(
+            Route("POST", "/v2/groups/{group_openid}/messages", group_openid="G2"),
+            json={"msg_type": 0, "content": "x"})
+    except RuntimeError:
+        pass
+    check("「群被禁言或者机器人被禁言」也能识别", plugin.mute.is_muted("qqo", "G2"))
+
+    # 发送成功 → 清状态
+    plugin._note_send_result(adapter, "G1", True, SimpleNamespace(ok=True, err=""))
+    check("发送成功后清除禁言状态", not plugin.mute.is_muted("qqo", "G1"))
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
 async def main():
     await test_lifecycle_runtime()
     await test_prompt_injection()
@@ -362,6 +424,7 @@ async def main():
     await test_reply_window_real_core()
     await test_chunked_wrapper()
     await test_proactive_extra_fields()
+    await test_mute_from_http_guard()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1
