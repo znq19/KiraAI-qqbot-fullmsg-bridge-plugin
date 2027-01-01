@@ -173,11 +173,15 @@ async def main():
     from admin_tools import build_tools
 
     ev_tool = FakeToolEvent()
-    # v1.3.3：需管理员权限的工具默认关，这里按"全开"构建以覆盖全部 12 个工具
+    # v1.7.0：7 个合并工具；把插件上的细项开关全开（门禁读插件实时配置）
+    for _k in ("admin_mute", "admin_mute_state", "admin_join_approval", "admin_kick",
+               "admin_member_roster", "admin_blacklist", "admin_recall_others"):
+        setattr(p4, _k, True)
     tools = {t.name: t(ctx=p4.ctx) for t in build_tools({
         "recall_enabled": True, "group_info_enabled": True,
         "member_query_enabled": True, "receive_files": True,
-        "bot_state_enabled": True,
+        "bot_state_enabled": True, "user_info_enabled": True,
+        "group_announce_enabled": True, "share_link_enabled": True,
         "admin_tools_enabled": True, "mute_enabled": True,
         "mute_state_enabled": True, "join_approval_enabled": True,
         "kick_enabled": True, "roster_enabled": True, "blacklist_enabled": True,
@@ -192,19 +196,21 @@ async def main():
           str(recall_call.get("url") if recall_call else None))
     check("4b 撤回：返回成功文案", "成功" in r1, r1)
 
-    r2 = await tools["set_qq_group_ban"].execute(ev_tool, user_id="M1", duration=600)
+    r2 = await tools["manage_qq_group_admin"].execute(
+        ev_tool, action="mute", user_id="M1", duration=600)
     ban_call = [c for c in calls if c["method"] == "POST" and "restrict_chat_setting" in c["path"]]
     check("4c 禁言：走了 POST + members",
           bool(ban_call) and "members" in ban_call[-1].get("json", {}), str(ban_call[-1:])[:200])
     check("4d 禁言：时长文案正确", "600" in r2, r2)
 
-    r3 = await tools["set_qq_group_ban"].execute(ev_tool, user_id="M1", duration=0)
+    r3 = await tools["manage_qq_group_admin"].execute(
+        ev_tool, action="lift", user_id="M1")
     check("4e 解禁：op=del", "解除" in r3, r3)
 
-    r4 = await tools["get_group_mute_state"].execute(ev_tool)
+    r4 = await tools["manage_qq_group_admin"].execute(ev_tool, action="mute_status")
     check("4f 禁言查询：返回可读文本", "全员禁言" in r4, r4)
 
-    r5 = await tools["get_qq_bot_state"].execute(ev_tool)
+    r5 = await tools["get_qq_group_info"].execute(ev_tool, include=["bot_state"])
     check("4g bot_state：识别出全量模式", "全部消息" in r5, r5)
     check("4h bot_state：识别出管理员身份", "管理员" in r5, r5)
 
@@ -214,7 +220,8 @@ async def main():
             raise RuntimeError("40062003 无操作权限")
 
     a4.client.api._http = PermErrHTTP()
-    r6 = await tools["set_qq_group_ban"].execute(ev_tool, user_id="M1", duration=60)
+    r6 = await tools["manage_qq_group_admin"].execute(
+        ev_tool, action="mute", user_id="M1", duration=60)
     check("4i 无权限错误被翻译成人话", "管理员" in r6 and r6.startswith("禁言失败"), r6)
 
     # =================== 链路 5：成员事件 ===================

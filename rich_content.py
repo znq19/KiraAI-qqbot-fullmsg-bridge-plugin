@@ -519,56 +519,33 @@ def split_markdown_and_keyboard(chain) -> tuple[Optional[str], Optional[dict], b
 # 提示词里给模型看的说明（会原样进 format 提示词的 message_types 段）
 # --------------------------------------------------------------------------- #
 MARKDOWN_TAG_DESCRIPTION = (
-    "<markdown>markdown 正文</markdown> 用富文本发本条消息（支持"
-    "标题/加粗/斜体/删除线/链接/图片/有序无序列表/代码块/块引用/分割线）。"
-    "长内容、步骤、对比这类需要排版的场合优先用它。"
-    "★ 必须用 <markdown> 包裹正文（写在 <text> 里、或转义成 &lt;markdown&gt; 都不会按富文本渲染）。"
-    "★ 平台**不支持任何 HTML 标签**（<audio> <video> <img> <div> 等会显示成文字）；"
-    "音频/视频一律给**可点击直链** `[▶ 播放](https://…/a.mp3)`（用标签包也不会出声，直链是唯一可行做法）。"
-    "★ 图片写成 `![描述](图片地址)`（系统会自动转成公网地址）。"
-    "★ 不要手写 <qqbot-at-user>/<qqbot-at-everyone> 之类平台标记，系统自动处理 @。"
-    "★ 官方指令标签可直接写进 markdown：<qqbot-cmd-enter text=\"xxx\" />（回车指令，点击即发送，仅单聊）、"
-    "<qqbot-cmd-input text=\"xxx\" show=\"xxx\" reference=\"false\" />（参数指令，点击插入输入框）。"
+    "<markdown>正文</markdown> 富文本消息（标题/加粗/斜体/删除线/链接/图片/列表/代码块/引用/分割线）；"
+    "长内容或要排版时用。必须用 <markdown> 包住（写在 <text> 里或转义了不会渲染）；"
+    "不支持 HTML 标签；音频/视频给直链 [▶ 播放](https://…/a.mp3)；"
+    "图片写 ![描述](地址)（系统自动转公网地址）；不要手写 @ 标记（系统自动处理）；"
+    "可用官方指令标签 <qqbot-cmd-enter text=\"…\"/>（仅单聊）、"
+    "<qqbot-cmd-input text=\"…\" show=\"…\" reference=\"false\"/>。"
+)
+#: 仅当 suggest_enabled 开时追加到 markdown 描述（<markdown suggest="A|B|C">）
+SUGGEST_HINT = "单聊可加 suggest=\"A|B|C\" 给建议回复（最多 3 条、每条 ≤20 字）。"
+#: 兼容旧引用（不再注册独立 <suggest> 标签）
+SUGGEST_TAG_DESCRIPTION = SUGGEST_HINT
+KEYBOARD_TAG_DESCRIPTION = (
+    "<keyboard>JSON</keyboard> 在消息最底部挂一排按钮（不能写进 md 正文）。"
+    "★ 正文与按钮放同一个 <msg>（正文用 <markdown>，支持完整 markdown：标题/列表/表格/图片）；"
+    "拆成两个 <msg> 会变成两条消息。"
+    "★ 上限 5 行×5 个、data ≤100 字、label ≤10 字；render_data：label / visited_label（点后文案）/ "
+    "style（0 灰线框｜1 蓝线框｜3 白底红字｜4 蓝底白字）。"
+    "★ 按钮类型：action.type=1 回调按钮（点击作为一条消息回到你，推荐）；"
+    "action.type=0 跳转网页/小程序；action.type=2 指令按钮（插入 @bot data；enter=true 单聊点一下即发）。"
+    "permission.type：0 指定用户（specify_user_ids）｜1 仅管理员｜2 所有人；"
+    "group_id：同组点一个其余变灰；modal：点前二次确认（≤40 字、无链接）。"
+    "次数/时间限制写在 <keyboard> 属性：max、per、once=\"1\"、ttl（秒）、until（如 22:30）、"
+    "cooldown、scope=\"all\"、label、deliver（all/last/off）、hard；不要用已废弃的 click_limit。"
+    "查账/管理用 qq_button。"
 )
 CARD_TAG_DESCRIPTION = (
-    "<card>图文卡片</card> 或 <card title=\"…\" description=\"…\" url=\"https://…\" pic_url=\"https://…\" />："
-    "发一张带图片/标题/描述/链接的图文卡片（QQ 里显示为可点击卡片）。"
-    "标题 1-50 字、描述 1-200 字、url 与 pic_url 必须 https。"
-    "★ 卡片是独立消息类型：同一条 <msg> 里不要再混 <text>/<markdown>（会被忽略）；"
-    "没有图片时可不填 pic_url。"
-)
-SUGGEST_TAG_DESCRIPTION = (
-    "<suggest>选项A|选项B|选项C</suggest>：仅单聊生效，在消息上方给用户显示最多 3 个可点的「建议回复」"
-    "（每条 ≤20 字，用户点一下即作为用户消息发回）。只对单聊的文本/Markdown 消息有效，群聊自动忽略。"
-    "可选项，不是每条都要加。"
-)
-KEYBOARD_TAG_DESCRIPTION = (
-    "<keyboard>JSON</keyboard> 在消息**最底部**挂一排按钮（不能写进 md 正文）。"
-    "★ 正文与按钮放**同一个 <msg>**（正文用 <markdown> 写排版：标题/列表/表格/图片都行）——"
-    "拆成两个 <msg> 会变成「一条只有字 + 一条只有按钮」。"
-    "★ 按钮优先用**回调按钮** action.type=1（点击直接回调后台、单聊群聊都行，"
-    "这次点击会作为一条消息回到你这里）；要「填进输入框由用户自己发」才用指令按钮 type=2；"
-    "跳转网页/小程序用 type=0。"
-    "★ JSON：{\"content\":{\"rows\":[{\"buttons\":[{\"id\":\"b1\","
-    "\"render_data\":{\"label\":\"点我\",\"style\":1,\"visited_label\":\"已点\"},"
-    "\"action\":{\"type\":1,\"data\":\"/签到\",\"permission\":{\"type\":2}}}]}]}}"
-    "；上限 5 行 × 5 个（共 25）、action.data ≤100 字符、label ≤10 字符；"
-    "按钮只能挂在 markdown 消息上（同一条 <msg> 里写 <markdown> 即可）。"
-    "★ 样式 render_data.style：0 灰线框（次要/取消）、1 蓝线框（普通）、"
-    "3 白底红字（危险）、4 蓝底白字（主推），按语义挑、别都用同一种。"
-    "★ 权限 action.permission.type：0 指定用户（配 specify_user_ids 点名）、"
-    "1 仅管理员、2 所有人（默认）。"
-    "★ 一排按钮「点一个其余变灰」：给它们同一个 Button.group_id（仅 type=1 有效）。"
-    "★ 点前二次确认：action.modal={\"content\":\"确认参加吗\"（≤40 字符、不能带链接）,"
-    "\"confirm_text\":\"确认\",\"cancel_text\":\"取消\"}。"
-    "★ action.click_limit（次数上限）**官方已弃用** ⇒ 想在群里限次/限人/截止请用下面的属性。"
-    "★★ **限次/限人/截止**（写在 <keyboard> 标签上的属性）："
-    "max=最多接受几次、per=每人最多几次、once=\"1\"=每人一次、ttl=多少秒后截止、"
-    "until=\"22:30\"=绝对截止时间、cooldown=连点保护秒数、label=活动名（查账用）、"
-    "scope=\"all\"=整条键盘共用一个额度（默认按按钮各算各的）。"
-    "默认 deliver=\"all\"：每次有效点击都转给你；**超额/过期/重复的点击默认不再转给你**"
-    "（需要时用 qq_button 查账）。想让中途不打扰就写 deliver=\"last\"（只在截止那次带汇总给你），"
-    "完全自己查账写 deliver=\"off\"。"
-    "★ 查账/管理统一用 `qq_button` 工具（action=stats 查账｜close 截止｜reset 重开｜"
-    "extend 加名额或延时）；默认只查当前会话，要看别的会话加 scope=\"all\"（结果会带会话名）。"
+    "<card title=\"…\" description=\"…\" url=\"https://…\" pic_url=\"https://…\" /> 或 "
+    "<card>{JSON}</card>：图文卡片（独立消息类型，同条 <msg> 不要再混 <text>/<markdown>）。"
+    "标题 1-50 字、描述 1-200 字、url/pic_url 必须 https，无图可省 pic_url。"
 )

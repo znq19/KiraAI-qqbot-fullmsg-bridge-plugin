@@ -362,7 +362,7 @@
         "name": "suggest_enabled",
         "type": "switch",
         "default": false,
-        "hint": "注册 suggest 标签 标签：单聊消息可带最多 3 条「建议回复」（每条≤20 字，用户点一下即发送）。默认关。"
+        "hint": "单聊消息可带「建议回复」（最多 3 条、每条 ≤20 字）：写在 markdown 标签的 suggest 属性上（如 suggest=“A|B|C”；需 markdown 开启）。默认关。"
       },
       "share_link_enabled": {
         "name": "share_link_enabled",
@@ -449,13 +449,13 @@
         "name": "user_info_enabled",
         "type": "switch",
         "default": true,
-        "hint": "启用 get_qq_user_info 工具：查用户昵称/头像/是否接收主动消息（无需管理员）。"
+        "hint": "允许 get_qq_user_info 查用户资料（昵称/头像及头像内容/是否接收主动消息/统一标识）。"
       },
       "group_announce_enabled": {
         "name": "group_announce_enabled",
         "type": "switch",
         "default": true,
-        "hint": "启用 get_qq_group_announces 工具：查群公告和入群须知（无需管理员）。"
+        "hint": "允许 get_qq_group_info 的 include 查群公告与入群须知（无需管理员）。"
       },
       "user_info_lookup": {
         "name": "user_info_lookup",

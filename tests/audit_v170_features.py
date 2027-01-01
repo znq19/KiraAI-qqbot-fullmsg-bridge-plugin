@@ -550,8 +550,8 @@ def test_tools():
         "user_info_enabled": True, "group_announce_enabled": True, "share_link_enabled": True,
         "admin_tools_enabled": False})]
     check("需要权限的开关关闭时不注册管理工具",
-          "get_qq_user_info" in names and "get_qq_group_announces" in names
-          and "create_qq_invite_link" in names and "set_qq_group_ban" not in names, str(names))
+          "get_qq_user_info" in names and "get_qq_group_info" in names
+          and "create_qq_invite_link" in names and "manage_qq_group_admin" not in names, str(names))
 
 
 # --------------------------------------------------------------------------- #

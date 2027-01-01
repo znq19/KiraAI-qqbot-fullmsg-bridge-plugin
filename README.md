@@ -43,7 +43,7 @@ websocket 回调最外层就被丢掉了 —— 报错是它唯一的痕迹。
 | **markdown** | `<markdown>` 标签 → 模型能发富文本。官方 2026-04-23 起，单聊/群聊自定义 markdown **对所有机器人开放**，无需申请模板；失败自动退纯文本 |
 | **内联按钮** | `<keyboard>` 标签 → 消息下方挂按钮；带完整 JSON 校验（行/列/长度），非法直接拒绝并告知模型 |
 | **按钮点击回调** | 用户点按钮 → **3 秒内回执**（官方硬要求，否则客户端一直转圈）→ 转成一条消息给模型 |
-| **工具** | 共 15 个，按「是否需要群管理权限」分两组：**无需权限的默认开**（撤回自己消息 / 群信息含人数与群主 / 按名字找人 / 读文件 / 机器人群内状态含管理员权限项 / 用户资料含头像识别 / 群公告与入群须知 / 邀请链接），**需权限的默认关**（禁言 / 禁言查询 / 加群审批 / 撤回他人 / 名册 / 踢人 / 黑名单）。**直接调官方接口，不依赖框架内部结构，跨版本可用** |
+| **工具** | 共 **7 个**：`get_qq_group_info`（群信息+公告+机器人群内状态）、`get_qq_user_info`（用户资料含头像识别 + 按名字搜人）、`recall_qq_msg`、`read_qq_attached_file`、`create_qq_invite_link`、`qq_button`（按钮账本）、`manage_qq_group_admin`（禁言/名册/踢人/黑名单/加群申请，需管理员）。**直接调官方接口，不依赖框架内部结构** |
 | **表情包（sticker）** | 框架内置表情包插件的 `<sticker>` 标签在官 bot 上**本来发不出来**（两个卡点：① 适配器没声明支持 sticker ⇒ 插件不给 QQ 会话注册这个标签；② 就算解析成 `Sticker` 元素，适配器的富媒体白名单只认 File/Image ⇒ 被丢掉）。本插件把 sticker 补进声明（**只在真的装了表情包时**），发送时再把 `Sticker` 换成等价图片（`file_type=1`）⇒ **QQ 里就是一整张图** |
 | **成员事件** | 有人进群/退群/申请加群 → 作为 System 消息告诉模型（需打开 `extra_intents`，默认关） |
 | **3.0 引用唤醒补洞** | 3.0 判断"这条引用是不是在叫机器人"用的是**内存里自己发过的消息**，**重启后失效**。桥接改读平台下发的 `author.bot`，重启后依然成立 |
@@ -172,7 +172,7 @@ websocket 回调最外层就被丢掉了 —— 报错是它唯一的痕迹。
 | `mute_unknown_ttl_seconds` | 60 | 不知道禁言到期时间时的保守有效期（秒） |
 | `reply_window_align` | 开 | 对齐官方被动回复窗口（群 60 分钟 / 5 次，管理员 50 次；核心仍是 300 秒/5 次时自动打补丁） |
 | `user_info_enabled` | 开 | 启用 `get_qq_user_info` 工具（昵称/头像/是否接收主动消息） |
-| `group_announce_enabled` | 开 | 启用 `get_qq_group_announces` 工具（群公告/入群须知） |
+| `group_announce_enabled` | 开 | 允许 `get_qq_group_info` 的 `include` 里查群公告/入群须知 |
 | `user_info_lookup` | 开 | 用官方用户资料接口（10 QPS）自动补全未知昵称 |
 | `user_avatar_describe` | 开 | 查用户资料时用视觉模型识别头像内容 |
 | `avatar_desc_cache_seconds` | 60 | 头像识别缓存（秒） |
@@ -195,7 +195,7 @@ QQ 官方适配器**两版都原生实现上传**（2.x `qq_official.py:_upload_
 | 配置项 | 默认 | 说明 |
 |---|---|---|
 | `group_info_enabled` | 开 | `get_qq_group_info`：查群名 / 简介 / 分类 / 标签 / **成员人数**。走官方白名单接口，群名能显示就说明已通过 |
-| `member_query_enabled` | 开 | `find_qq_group_member`：按昵称 / 身份编号在**本机器人见过的成员**里找人（含新接入的 @ 消息 `mentions` 来源，顺带学到群内角色）。官方拿不到全群名册，搜不到没露过面的人是正常的 |
+| `member_query_enabled` | 开 | 允许 `get_qq_user_info` 的 `keyword` 按昵称 / 身份编号在本群成员里搜（只含发过言/被 @/被引用的成员） |
 | `member_notice_enabled` | 开 | **成员加入/退出**作为 System 消息告诉模型（需 `extra_intents`）。这两个事件官方文档未要求管理员权限 |
 | `receive_files` | 开 | `read_qq_attached_file`：用户发来的文本类文件按需读取。图片/语音/视频核心已能直接看，不受此开关影响 |
 
@@ -207,14 +207,14 @@ QQ 官方适配器**两版都原生实现上传**（2.x `qq_official.py:_upload_
 | 配置项 | 默认 | 说明 |
 |---|---|---|
 | `admin_tools_enabled` | **关** | 群管理工具总闸 |
-| `admin_mute` | 关 | `set_qq_group_ban`：禁言 / 解禁（≤30 天，单次 ≤20 人） |
-| `admin_mute_state` | 关 | `get_group_mute_state`：查全员禁言模式与禁言中成员（**只能查不能改** —— 官方 POST 只支持成员级） |
+| `admin_mute` | 关 | `manage_qq_group_admin` 的 `mute` / `lift`（禁言 / 解禁，≤30 天） |
+| `admin_mute_state` | 关 | `manage_qq_group_admin` 的 `mute_status`（查全员禁言模式与禁言中成员） |
 | `admin_join_request_notice` | **关** | 有人申请加群时提醒模型一声（只提醒不操作）。★ 官方原文「**只有当机器人是群管理员时才可以收到此事件**」⇒ 属"需管理员"类，默认关 |
-| `admin_join_approval` | 关 | `manage_qq_group_join_request`：查 / 批准 / 拒绝加群申请（**仅需管理员，不属内邀**） |
+| `admin_join_approval` | 关 | `manage_qq_group_admin` 的 `join_list` / `join_approve` / `join_decline`（加群申请） |
 | `admin_recall_others` | 关 | 撤回**他人**消息（官方限 2 分钟内） |
-| `admin_member_roster` | 关 | `get_qq_group_member_roster`：全群名册 / 成员详情。官方标注**内邀接入中**，不可用时自动记住并不再重试 |
-| `admin_kick` | 关 | `kick_qq_group_member`：移出群成员（同样属内邀，自动降级） |
-| `admin_blacklist` | 关 | `manage_qq_group_blacklist`：群黑名单查 / 增 / 删（同样属内邀，自动降级） |
+| `admin_member_roster` | 关 | `manage_qq_group_admin` 的 `roster` / `member_info`（全群名册 / 成员详情；内邀接口，不可用会自动记住） |
+| `admin_kick` | 关 | `manage_qq_group_admin` 的 `kick`（移出成员；内邀接口，自动降级） |
+| `admin_blacklist` | 关 | `manage_qq_group_admin` 的 `blacklist_list` / `blacklist_add` / `blacklist_remove`（内邀接口，自动降级） |
 
 ### 主动消息通道（默认开）
 
@@ -640,6 +640,7 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 - **被动回复窗口对齐**：群 60 分钟 / 5 次（管理员/群主 50 次）；核心已改对则自动让位。
 - **群昵称**：`author.member_nickname` 填进 `sender.group_nickname`（独立字段，不覆盖 `nickname`）。
 - **群名 miss 即拉**：3.x 新群首条消息不再等 15 秒巡检，立刻排队补拉。
+- **工具合并（15 → 7）**：`get_qq_group_info`（群信息+公告+机器人群内状态）、`get_qq_user_info`（用户资料+按名字搜人）、`manage_qq_group_admin`（禁言/名册/踢人/黑名单/加群申请 12 个 action，细项开关改为 action 级门禁）；`qq_button` 用 `target` 统一 4 个定位参数；`<suggest>` 并入 `<markdown suggest="A|B|C">`；标签描述压缩；工具描述去掉"无需管理员/官方拿不到…"等冗余与错误码，`recall_qq_msg` 修正「qqo- 展示 id 也能用」；补上 `admin_recall_others` 门禁（确认是他人消息且未开启时拒绝）。
 - **修复**：撤回新错误码 40064009/40064010；多适配器 `V3Enhancer` 状态串号与 `publish_synthetic_event` 投错适配器；C2C 戳一戳不再误触发「输入中」。
 
 </details>
@@ -3869,6 +3870,9 @@ v1.3.4 我把它**排除**了（怕机器人自己被搜出来）。但这其实
 
 > `admin_send_file`（发文件）**不需要任何权限**，所以放在管理组里但**默认开**，且不受总闸影响。
 
+> **v1.7.0 提示**：以下历史小节里的旧工具名已合并为 7 个工具（见更新日志 v1.7.0 与 README 顶部「它做了什么」）：
+> `get_qq_group_info`（含公告/机器人群内状态）、`get_qq_user_info`（含按名字找人）、`manage_qq_group_admin`（含全部管理员操作）。
+
 ### 新增能力（都不需要权限，默认开）
 
 * **`get_qq_group_info` —— 群信息**。群名、群简介、群分类、群标签，以及**群成员人数**
@@ -4045,7 +4049,7 @@ v1.3.4 我把它**排除**了（怕机器人自己被搜出来）。但这其实
 | **markdown** | `<markdown>` 标签 → 富文本。官方 2026-04-23 起，单聊/群聊自定义 markdown **对所有机器人开放，无需申请模板**；被拒（`304036`/`40034127`…）自动退回纯文本并剥掉平台标记 |
 | **内联按钮** | `<keyboard>` 标签 → 消息下方挂按钮，带完整校验（行 ≤5 / 每行 ≤5 / `data` ≤100 字符） |
 | **按钮点击** | INTERACTION_CREATE → **3 秒内回执**（官方硬要求）→ 转成一条消息给模型 |
-| **群管理工具** | `recall_qq_msg` / `set_qq_group_ban` / `get_group_mute_state` / `get_qq_bot_state`，**Route 直发、跨世代可用**，错误码翻译成人话 |
+| **群管理工具** | `recall_qq_msg` / `manage_qq_group_admin` / `get_qq_group_info`（含机器人群内状态），**Route 直发**，错误码翻译成人话 |
 | **成员事件** | 进群/退群/加群申请 → System 消息（需 `extra_intents`，默认关） |
 | **3.0 引用唤醒补洞** | 3.0 判"引用是否在叫机器人"用的是**内存里自己发过的消息**，**重启后失效**（实测 `is_mentioned=False`）；桥接改读平台下发的 `author.bot`，重启后仍成立 |
 

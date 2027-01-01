@@ -123,7 +123,7 @@ from rich_content import (
     MarkdownText,
     MARKDOWN_TAG_DESCRIPTION,
     SuggestMarker,
-    SUGGEST_TAG_DESCRIPTION,
+    SUGGEST_HINT,
     split_markdown_and_keyboard,
     split_outgoing_markers,
     validate_card,
@@ -870,6 +870,7 @@ class QQOfficialGroupBridge(BasePlugin):
         try:
             if self.ctx is not None:
                 setattr(self.ctx, "_bridge_identities", self.identities)
+                setattr(self.ctx, "_bridge_plugin", self)
                 setattr(self.ctx, "_bridge_avatar_cfg", {
                     "enabled": bool(self.user_avatar_describe),
                     "ttl": int(self.avatar_desc_cache_seconds),
@@ -2043,11 +2044,13 @@ class QQOfficialGroupBridge(BasePlugin):
             logger.debug("[QQBOT-BRIDGE] 注入 L1 工具失败: %s", exc)
 
         # ---- markdown / keyboard 标签（description 会进 format 提示词）----
+        _md_desc = MARKDOWN_TAG_DESCRIPTION
+        if self.suggest_enabled:
+            _md_desc = _md_desc + " " + SUGGEST_HINT
         for cls, desc, wanted in (
-            (MarkdownTag, MARKDOWN_TAG_DESCRIPTION, self.markdown_enabled),
+            (MarkdownTag, _md_desc, self.markdown_enabled),
             (KeyboardTag, KEYBOARD_TAG_DESCRIPTION, self.keyboard_enabled),
             (CardTag, CARD_TAG_DESCRIPTION, self.card_enabled),
-            (SuggestTag, SUGGEST_TAG_DESCRIPTION, self.suggest_enabled),
         ):
             if not wanted:
                 continue
@@ -2231,7 +2234,20 @@ class QQOfficialGroupBridge(BasePlugin):
 
     def remember_sent_ref(self, adapter, target_id: str, sent_id: str,
                           ref_idx: str, is_group: bool) -> None:
-        """记录机器人自己发出消息的 REFIDX（以后才能引用它）。"""
+        """记录机器人自己发出消息的 REFIDX（以后才能引用它），并登记"自己发的"消息 id。"""
+        # ★ 先登记 sent id（即使没有 ref_idx 也要记 —— 撤回他人消息的门禁用）
+        try:
+            table = getattr(adapter, "_qqbot_bridge_sent_ids", None)
+            if not isinstance(table, dict):
+                table = OrderedDict()
+                adapter._qqbot_bridge_sent_ids = table
+            table[(bool(is_group), str(target_id), str(sent_id))] = True
+            while len(table) > 1024:
+                table.popitem(last=False)
+        except Exception:
+            pass
+        if not str(ref_idx or "").strip():
+            return
         try:
             display = adapter._display_message_id(str(sent_id))
         except Exception:
@@ -5566,6 +5582,14 @@ class QQOfficialGroupBridge(BasePlugin):
         #   message can wake the bot; the proactive path must do the same.
         try:
             sent_ref = extract_sent_ref_idx(result)
+            if message_id:
+                table = getattr(adapter, "_qqbot_bridge_sent_ids", None)
+                if not isinstance(table, dict):
+                    table = OrderedDict()
+                    adapter._qqbot_bridge_sent_ids = table
+                table[(bool(is_group), str(target_id), str(message_id))] = True
+                while len(table) > 1024:
+                    table.popitem(last=False)
             refs = self._adapter_attr(adapter, "_message_references")
             if isinstance(refs, dict) and sent_ref and message_id:
                 refs[(bool(is_group), str(target_id), message_id)] = sent_ref
@@ -5607,7 +5631,16 @@ class MarkdownTag(_BridgeTag):
         text = (value or "").strip()
         if not text:
             return []
-        return [MarkdownText(text)]
+        out = [MarkdownText(text)]
+        # v1.7.0：<markdown suggest="A|B|C"> 附带单聊建议回复（原 <suggest> 标签并入）
+        try:
+            if isinstance(kwargs, dict) and kwargs.get("suggest"):
+                items = validate_suggest(str(kwargs.get("suggest") or ""), kwargs or {})
+                if items:
+                    out.append(SuggestMarker(items))
+        except Exception:
+            pass
+        return out
 
 
 class KeyboardTag(_BridgeTag):
@@ -5659,17 +5692,6 @@ class CardTag(_BridgeTag):
         if not card:
             return []
         return [CardMarker(card)]
-
-
-class SuggestTag(_BridgeTag):
-    name = "suggest"
-    description = SUGGEST_TAG_DESCRIPTION
-
-    async def handle(self, value: str, **kwargs):
-        items = validate_suggest(value or "", kwargs or {})
-        if not items:
-            return []
-        return [SuggestMarker(items)]
 
 
 # --------------------------------------------------------------------------- #

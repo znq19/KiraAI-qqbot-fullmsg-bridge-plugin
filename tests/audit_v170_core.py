@@ -138,8 +138,8 @@ async def test_prompt_injection():
           {"markdown", "keyboard", "card"} <= set(names) and "suggest" not in names,
           str(names))
     tools = [t.name for t in req.tool_set.tools]
-    check("默认注入新工具（用户资料/群公告/分享链接）",
-          {"get_qq_user_info", "get_qq_group_announces",
+    check("默认注入新工具（用户资料/群信息/分享链接）",
+          {"get_qq_user_info", "get_qq_group_info",
            "create_qq_invite_link"} <= set(tools), str(tools))
     check("没有禁言/群动态时不多注入 prompt",
           all(getattr(p, "name", "") not in ("qqbot_mute_notice", "qqbot_social_env")

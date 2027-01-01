@@ -181,6 +181,8 @@ def main():
     adapter.client.api._http = FakeHTTP()
 
     class Ctx:
+        _bridge_plugin = type("P", (), {"admin_join_approval": True})()
+
         class M:
             def get_adapter(self, n):
                 return adapter
@@ -200,9 +202,9 @@ def main():
 
     tool = [t for t in AT.build_tools(
         {"admin_tools_enabled": True, "join_approval_enabled": True})
-        if t.name == "manage_qq_group_join_request"][0](ctx=Ctx())
+        if t.name == "manage_qq_group_admin"][0](ctx=Ctx())
     listed = asyncio.new_event_loop().run_until_complete(
-        tool.execute(E(), action="list"))
+        tool.execute(E(), action="join_list"))
     for ln in listed.splitlines():
         print("    " + ln)
     check("★ list 输出里带 openid（用户要求）", "EVIL001" in listed)

@@ -68,6 +68,24 @@ def humanize_error(exc: Exception) -> str:
     return text[:200] or type(exc).__name__
 
 
+def _plugin_of(ctx):
+    """取桥接插件实例（用于读实时配置开关；拿不到返回 None）。"""
+    try:
+        return getattr(ctx, "_bridge_plugin", None) if ctx is not None else None
+    except Exception:
+        return None
+
+
+def _flag(ctx, name: str, default: bool = False) -> bool:
+    plugin = _plugin_of(ctx)
+    if plugin is None:
+        return default
+    try:
+        return bool(getattr(plugin, name, default))
+    except Exception:
+        return default
+
+
 class _ApiTool(BaseTool):
     """L1 工具的公共基类：负责拿 client、拿 target、兜异常。"""
 
@@ -140,16 +158,14 @@ class _ApiTool(BaseTool):
 class RecallQQMsgTool(_ApiTool):
     name = "recall_qq_msg"
     description = (
-        "撤回一条 QQ 官方机器人会话里的消息。"
-        "注意：官方只允许撤回 2 分钟内发送的消息；机器人是群管理员时可以撤回他人消息，"
-        "普通成员身份只能撤回机器人自己发的消息。"
+        "撤回一条消息（2 分钟内有效；管理员可撤他人消息，否则只能撤自己发的）。"
     )
     parameters = {
         "type": "object",
         "properties": {
             "message_id": {
                 "type": "string",
-                "description": "要撤回的消息 ID（消息 id，不是展示用的 qqo-xxx）",
+                "description": "消息 id（真实 id 或展示用 qqo-… 均可）",
             },
         },
         "required": ["message_id"],
@@ -166,6 +182,16 @@ class RecallQQMsgTool(_ApiTool):
         #   `40061001 请求参数无效`（实测）。官方适配器内部维护着一张
         #   「展示态 id → 真实 id」的表（`_reply_id_aliases`），必须反查一次。
         resolved, found = self._to_raw_message_id(event, target, message_id, is_group)
+
+        # ★ admin_recall_others（默认关）：确认是"别人发来的消息"时拦下
+        try:
+            if (not _flag(self.ctx, "admin_recall_others", False)
+                    and not self._is_own_message(event, target, resolved, is_group)
+                    and self._is_received_message(event, target, resolved, is_group)):
+                return ("撤回失败：撤回他人消息未开启（在插件配置打开 admin_recall_others，"
+                        "且机器人需是群管理员）")
+        except Exception:
+            pass
 
         path = ("/v2/groups/{group_openid}/messages/{message_id}" if is_group
                 else "/v2/users/{user_openid}/messages/{message_id}")
@@ -242,6 +268,47 @@ class RecallQQMsgTool(_ApiTool):
                         return str(raw2), True
         return mid, False
 
+
+    def _holders(self, event):
+        adapter = self._adapter(event)
+        out = []
+        if adapter is not None:
+            out.append(adapter)
+            try:
+                from core.adapter.capabilities import IMCapability
+                out.append(adapter.get_capability(IMCapability))
+            except Exception:
+                pass
+        return out
+
+    def _is_own_message(self, event, target: str, raw_id: str, is_group: bool) -> bool:
+        key = (bool(is_group), str(target), str(raw_id))
+        for holder in self._holders(event):
+            if holder is None:
+                continue
+            sent = getattr(holder, "_sent_message_ids", None)
+            if isinstance(sent, (set, list, tuple)) and key in sent:
+                return True
+            table = getattr(holder, "_qqbot_bridge_sent_ids", None)
+            if isinstance(table, dict) and key in table:
+                return True
+        return False
+
+    def _is_received_message(self, event, target: str, raw_id: str, is_group: bool) -> bool:
+        """核心 3.x 的 _received_messages 里有没有这条（有 ⇒ 是收到的他人消息）。"""
+        for holder in self._holders(event):
+            if holder is None:
+                continue
+            received = getattr(holder, "_received_messages", None)
+            if isinstance(received, dict):
+                for k in received.keys():
+                    try:
+                        if (len(k) >= 3 and k[0] == bool(is_group)
+                                and str(k[1]) == str(target) and str(k[2]) == str(raw_id)):
+                            return True
+                    except Exception:
+                        continue
+        return False
 
 # --------------------------------------------------------------------------- #
 # 2. 禁言 / 解禁
@@ -1151,15 +1218,15 @@ class GetQQGroupAnnouncesTool(_ApiTool):
 class CreateQQShareLinkTool(_ApiTool):
     name = "create_qq_invite_link"
     description = (
-        "生成「邀请用户添加机器人为好友」的分享链接（可带 callback_data，≤32 字符；"
-        "用户通过链接加好友后，机器人的 FRIEND_ADD 通知会带回这个参数）。无需管理员权限。"
+        "生成邀请用户添加机器人为好友的分享链接；用户通过链接加好友时，"
+        "callback_data 会随 FRIEND_ADD 通知回传。"
     )
     parameters = {
         "type": "object",
         "properties": {
             "callback_data": {
                 "type": "string",
-                "description": "可选，回传数据（≤32 字符），用于区分来源",
+                "description": "可选，≤32 字符，用于区分来源",
             },
         },
     }
@@ -1185,43 +1252,236 @@ class CreateQQShareLinkTool(_ApiTool):
 
 
 #: 按配置开关挑选要注册的工具（v1.3.3：分组、细粒度）
+# =========================================================================== #
+# v1.7.0 工具合并（7 个工具）：群资料三合一 / 查人二合一 / 群管理十二合一
+# =========================================================================== #
+_SECTION_CN = {"info": "群基本信息", "announces": "群公告与入群须知", "bot_state": "机器人群内状态"}
+
+
+def _norm_ids(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = value.replace("，", ",").replace(" ", ",").split(",")
+        return [x.strip() for x in parts if x.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    return [str(value).strip()] if str(value).strip() else []
+
+
+class GetQQGroupInfoMergedTool(_ApiTool):
+    name = "get_qq_group_info"
+    description = (
+        "查当前群资料：基本信息（群名/简介/分类/标签/人数/群主）、公告与入群须知、"
+        "机器人群内状态（收消息范围/能否主动发言/身份/管理员权限项）。"
+        "include 选查哪几类，默认 info。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "include": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["info", "announces", "bot_state"]},
+                "description": "要查哪几类，默认 info",
+            },
+            "limit": {"type": "integer", "description": "公告每页条数，默认 10，最大 50"},
+            "cursor": {"type": "string", "description": "公告翻页游标（上次返回的 next_cursor）"},
+        },
+    }
+
+    async def execute(self, event, *args, include=None, limit: int = 0, cursor: str = "",
+                      **kwargs) -> str:
+        if not self._is_group(event):
+            return "查询失败：该操作只在群聊中可用"
+        raw_inc = include
+        if isinstance(raw_inc, str):
+            raw_inc = raw_inc.replace("，", ",").split(",")
+        inc = [str(x).strip().lower() for x in (raw_inc or []) if str(x).strip()]
+        enabled = {
+            "info": _flag(self.ctx, "group_info_enabled", True),
+            "announces": _flag(self.ctx, "group_announce_enabled", True),
+            "bot_state": _flag(self.ctx, "bot_state_enabled", True),
+        }
+        if not inc:
+            inc = ["info"] if enabled["info"] else [k for k, v in enabled.items() if v][:1]
+        blocks = []
+        for sec in inc:
+            if sec not in enabled:
+                blocks.append(f"未知部分：{sec}（可用 info / announces / bot_state）")
+                continue
+            if not enabled[sec]:
+                blocks.append(f"【{_SECTION_CN.get(sec, sec)}】该功能未开启")
+                continue
+            if sec == "info":
+                text = await GetGroupInfoTool(ctx=self.ctx).execute(event)
+                blocks.append("【群基本信息】\n" + text)
+            elif sec == "announces":
+                text = await GetQQGroupAnnouncesTool(ctx=self.ctx).execute(
+                    event, limit=limit, cursor=cursor)
+                blocks.append("【群公告与入群须知】\n" + text)
+            else:
+                text = await GetQQBotStateTool(ctx=self.ctx).execute(event)
+                blocks.append("【机器人群内状态】\n" + text)
+        return "\n\n".join(b for b in blocks if b)
+
+
+class GetQQUserInfoMergedTool(_ApiTool):
+    name = "get_qq_user_info"
+    description = (
+        "查人：传 user_openid 查资料（昵称/头像及头像内容/是否接收主动消息/统一标识）；"
+        "传 keyword 在本群成员里模糊搜；都不传 = 查当前发消息的人（单聊即对方）。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "user_openid": {"type": "string", "description": "要查的用户 openid"},
+            "keyword": {
+                "type": "string",
+                "description": "昵称片段或 openid 前缀（只含本群发过言/被 @/被引用过的成员）",
+            },
+        },
+    }
+    group_only = False
+
+    async def execute(self, event, *args, user_openid: str = "", keyword: str = "",
+                      **kwargs) -> str:
+        if keyword and not user_openid:
+            if not _flag(self.ctx, "member_query_enabled", True):
+                return "该功能未开启（配置项：member_query_enabled）"
+            return await FindGroupMemberTool(ctx=self.ctx).execute(event, keyword=keyword)
+        if not _flag(self.ctx, "user_info_enabled", True):
+            return "该功能未开启（配置项：user_info_enabled）"
+        return await GetQQUserInfoTool(ctx=self.ctx).execute(event, user_openid=user_openid)
+
+
+class ManageQQGroupAdminTool(_ApiTool):
+    name = "manage_qq_group_admin"
+    description = (
+        "群管理（需管理员；roster/kick/blacklist 为内邀接口，不可用会说明）："
+        "禁言 mute_status｜mute｜lift；成员 roster｜member_info｜kick；"
+        "黑名单 blacklist_list｜blacklist_add｜blacklist_remove；"
+        "加群申请 join_list｜join_approve｜join_decline。"
+        "mute/kick/blacklist_add/join_approve/join_decline 请先确认再执行。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": [
+                    "mute_status", "mute", "lift",
+                    "roster", "member_info", "kick",
+                    "blacklist_list", "blacklist_add", "blacklist_remove",
+                    "join_list", "join_approve", "join_decline",
+                ],
+                "description": "要做的操作",
+            },
+            "user_id": {
+                "type": "string",
+                "description": "mute/lift/member_info/join_approve/join_decline 的成员或申请人 openid",
+            },
+            "member_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "kick/blacklist_add/blacklist_remove 的 openid 列表，最多 20",
+            },
+            "duration": {
+                "type": "integer",
+                "description": "mute 时长（秒），默认 600，最大 2592000（30 天）",
+                "default": 600,
+            },
+            "reason": {"type": "string", "description": "join_decline 理由（可省）"},
+            "also_blacklist": {"type": "boolean", "description": "kick 或 join_decline 时同时加入黑名单"},
+            "join_request_id": {"type": "string", "description": "join_approve/join_decline 可选：申请 ID（来自 join_list）"},
+            "cursor": {"type": "string", "description": "roster/blacklist_list/join_list 的翻页游标"},
+        },
+        "required": ["action"],
+    }
+
+    @staticmethod
+    def _deny(cfg_key: str) -> str:
+        return f"该功能未开启（配置项：{cfg_key}）"
+
+    async def execute(self, event, *args, action: str = "", user_id: str = "",
+                      member_ids=None, duration: int = 600, reason: str = "",
+                      also_blacklist: bool = False, join_request_id: str = "",
+                      cursor: str = "", **kwargs) -> str:
+        act = str(action or "").strip().lower()
+        ids = _norm_ids(member_ids)
+        try:
+            dur = int(duration)
+        except (TypeError, ValueError):
+            dur = 600
+
+        if act == "mute_status":
+            if not _flag(self.ctx, "admin_mute_state", False):
+                return self._deny("admin_mute_state")
+            return await GetGroupMuteStateTool(ctx=self.ctx).execute(event)
+        if act in ("mute", "lift"):
+            if not _flag(self.ctx, "admin_mute", False):
+                return self._deny("admin_mute")
+            if not user_id:
+                return "操作失败：请提供 user_id（目标成员 openid）"
+            return await SetGroupMuteTool(ctx=self.ctx).execute(
+                event, user_id=user_id, duration=0 if act == "lift" else dur)
+        if act in ("roster", "member_info"):
+            if not _flag(self.ctx, "admin_member_roster", False):
+                return self._deny("admin_member_roster")
+            if act == "member_info":
+                if not user_id:
+                    return "操作失败：请提供 user_id（成员 openid）"
+                return await GroupMemberRosterTool(ctx=self.ctx).execute(event, member_id=user_id)
+            return await GroupMemberRosterTool(ctx=self.ctx).execute(event, cursor=cursor)
+        if act == "kick":
+            if not _flag(self.ctx, "admin_kick", False):
+                return self._deny("admin_kick")
+            if not ids:
+                return "操作失败：请提供 member_ids（要移出的成员 openid 列表）"
+            return await KickGroupMemberTool(ctx=self.ctx).execute(
+                event, member_ids=ids, also_blacklist=also_blacklist)
+        if act in ("blacklist_list", "blacklist_add", "blacklist_remove"):
+            if not _flag(self.ctx, "admin_blacklist", False):
+                return self._deny("admin_blacklist")
+            sub = {"blacklist_list": "list", "blacklist_add": "add",
+                   "blacklist_remove": "remove"}[act]
+            return await GroupBlacklistTool(ctx=self.ctx).execute(
+                event, action=sub, member_ids=ids, cursor=cursor)
+        if act in ("join_list", "join_approve", "join_decline"):
+            if not _flag(self.ctx, "admin_join_approval", False):
+                return self._deny("admin_join_approval")
+            sub = {"join_list": "list", "join_approve": "approve",
+                   "join_decline": "decline"}[act]
+            return await JoinRequestTool(ctx=self.ctx).execute(
+                event, action=sub, member_id=user_id, join_request_id=join_request_id,
+                reason=reason, also_blacklist=also_blacklist, cursor=cursor)
+        return (f"未知 action={action}（可用：mute_status / mute / lift / roster / member_info / "
+                f"kick / blacklist_list / blacklist_add / blacklist_remove / join_list / "
+                f"join_approve / join_decline）")
+
+
 def build_tools(cfg: dict) -> list:
     tools = []
 
-    # ---- 无需权限：撤回（自己）/ 群信息 / 找人 ----
+    # ---- 无需权限（默认开）：7 个工具里的 6 个 ----
     if cfg.get("recall_enabled", True):
         tools.append(RecallQQMsgTool)
-    if cfg.get("group_info_enabled", True):
-        tools.append(GetGroupInfoTool)
-    if cfg.get("member_query_enabled", True):
-        tools.append(FindGroupMemberTool)
+    if (cfg.get("group_info_enabled", True) or cfg.get("group_announce_enabled", True)
+            or cfg.get("bot_state_enabled", True)):
+        tools.append(GetQQGroupInfoMergedTool)
+    if cfg.get("user_info_enabled", True) or cfg.get("member_query_enabled", True):
+        tools.append(GetQQUserInfoMergedTool)
     if cfg.get("receive_files", True):
         try:
             from file_intake import ReadAttachedFileTool
             tools.append(ReadAttachedFileTool)
         except Exception:
             pass
-    if cfg.get("bot_state_enabled", True):
-        tools.append(GetQQBotStateTool)
-    if cfg.get("user_info_enabled", True):
-        tools.append(GetQQUserInfoTool)
-    if cfg.get("group_announce_enabled", True):
-        tools.append(GetQQGroupAnnouncesTool)
     if cfg.get("share_link_enabled", True):
         tools.append(CreateQQShareLinkTool)
 
-    # ---- 需要管理员：受总开关 admin_tools_enabled 控制 ----
-    if cfg.get("admin_tools_enabled", False):
-        if cfg.get("mute_enabled", False):
-            tools.append(SetGroupMuteTool)
-        if cfg.get("mute_state_enabled", False):
-            tools.append(GetGroupMuteStateTool)
-        if cfg.get("join_approval_enabled", False):
-            tools.append(JoinRequestTool)
-        if cfg.get("kick_enabled", False):
-            tools.append(KickGroupMemberTool)
-        if cfg.get("roster_enabled", False):
-            tools.append(GroupMemberRosterTool)
-        if cfg.get("blacklist_enabled", False):
-            tools.append(GroupBlacklistTool)
+    # ---- 需要管理员（总闸 + 细项门禁）：1 个工具 ----
+    if cfg.get("admin_tools_enabled", False) and any(cfg.get(k, False) for k in (
+            "mute_enabled", "mute_state_enabled", "join_approval_enabled",
+            "kick_enabled", "roster_enabled", "blacklist_enabled")):
+        tools.append(ManageQQGroupAdminTool)
     return tools

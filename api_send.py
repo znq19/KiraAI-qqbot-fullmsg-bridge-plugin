@@ -525,18 +525,18 @@ class ApiSendPatcher:
         # ⑤ 记住"机器人自己发的这条"的 ref_idx（以后才能引用它）
         try:
             sent_ref = _extract_ref_idx(result)
-            if sent_ref:
-                target = kwargs.get("group_openid") if is_group else kwargs.get("openid")
-                sent_id = result.get("id") if isinstance(result, dict) else None
-                if target and sent_id:
-                    self.plugin.remember_sent_ref(adapter, str(target), str(sent_id),
-                                                  sent_ref, is_group)
-                # ★ v1.6.32：把"发送回执的消息 id"绑到按钮策略上 ⇒ 点击可精确匹配
-                if _policy_key and sent_id:
-                    try:
-                        self.plugin.bind_button_policy(_policy_key, str(sent_id))
-                    except Exception:
-                        pass
+            target = kwargs.get("group_openid") if is_group else kwargs.get("openid")
+            sent_id = result.get("id") if isinstance(result, dict) else None
+            if target and sent_id:
+                # ★ 即使没有 ref_idx 也要登记 sent id（撤回他人消息门禁 / 引用识别都要用）
+                self.plugin.remember_sent_ref(adapter, str(target), str(sent_id),
+                                              sent_ref or "", is_group)
+            # ★ v1.6.32：把"发送回执的消息 id"绑到按钮策略上 ⇒ 点击可精确匹配
+            if _policy_key and sent_id:
+                try:
+                    self.plugin.bind_button_policy(_policy_key, str(sent_id))
+                except Exception:
+                    pass
         except Exception as exc:
             self.logger.debug("[QQBOT-BRIDGE] 记录已发送消息的 ref_idx 失败: %s", exc)
 

@@ -117,6 +117,14 @@ def main():
         return adapter
 
     class FakeCtx:
+        _bridge_plugin = type("P", (), {
+            "admin_mute": True, "admin_mute_state": True, "admin_join_approval": True,
+            "admin_kick": True, "admin_member_roster": True, "admin_blacklist": True,
+            "admin_recall_others": True, "group_info_enabled": True,
+            "group_announce_enabled": True, "bot_state_enabled": True,
+            "user_info_enabled": True, "member_query_enabled": True,
+        })()
+
         def __init__(self, adapter):
             class M:
                 def get_adapter(self, n):
@@ -155,7 +163,7 @@ def main():
     ctx = FakeCtx(adapter)
     ctx._bridge_identities = st
     tool = [c for c in build_tools({"member_query_enabled": True})
-            if c.name == "find_qq_group_member"][0](ctx=ctx)
+            if c.name == "get_qq_user_info"][0](ctx=ctx)
     r = loop.run_until_complete(tool.execute(make_event(adapter), keyword="小"))
     check("★ 找人：命中并显示角色", "小明" in r and "管理员" in r, r)
     r2 = loop.run_until_complete(tool.execute(make_event(adapter), keyword="查无此人"))
@@ -167,8 +175,8 @@ def main():
     AT.mark_invite_blocked("qq", "members")
     calls.clear()
     tool = [c for c in build_tools({"admin_tools_enabled": True, "roster_enabled": True})
-            if c.name == "get_qq_group_member_roster"][0](ctx=FakeCtx(adapter))
-    r = loop.run_until_complete(tool.execute(make_event(adapter)))
+            if c.name == "manage_qq_group_admin"][0](ctx=FakeCtx(adapter))
+    r = loop.run_until_complete(tool.execute(make_event(adapter), action="roster"))
     check("★ 内邀端点：直接返回说明且**不发请求**", "内邀" in r and not calls, f"{r} calls={len(calls)}")
 
     # --- 内邀：首次调用命中内邀错误 => 记住 + 人话 ---
@@ -176,8 +184,8 @@ def main():
     calls.clear()
     adapter2 = make_adapter(calls, {"members": RuntimeError("code=11253 应用无接口访问权限")})
     tool = [c for c in build_tools({"admin_tools_enabled": True, "roster_enabled": True})
-            if c.name == "get_qq_group_member_roster"][0](ctx=FakeCtx(adapter2))
-    r = loop.run_until_complete(tool.execute(make_event(adapter2)))
+            if c.name == "manage_qq_group_admin"][0](ctx=FakeCtx(adapter2))
+    r = loop.run_until_complete(tool.execute(make_event(adapter2), action="roster"))
     check("★ 首次撞内邀：返回人话（非原始报错）", "内邀" in r and "11253" not in r, r)
     check("★ 撞过之后被记住（下次守卫直接拦）", AT.invite_blocked("qq", "members"))
 
@@ -190,9 +198,9 @@ def main():
     adapter4 = make_adapter(calls, {"approval_join_request":
                                     RuntimeError("code=40062003 无操作权限")})
     tool = [c for c in build_tools({"admin_tools_enabled": True, "join_approval_enabled": True})
-            if c.name == "manage_qq_group_join_request"][0](ctx=FakeCtx(adapter4))
+            if c.name == "manage_qq_group_admin"][0](ctx=FakeCtx(adapter4))
     r = loop.run_until_complete(tool.execute(
-        make_event(adapter4), action="approve", member_id="X"))
+        make_event(adapter4), action="join_approve", user_id="X"))
     check("★ 权限错误翻译成需要管理员的人话", "管理员" in r, r)
 
     # --- 加群申请列表（仅需管理员，不属内邀） ---
@@ -204,8 +212,8 @@ def main():
          "verify_info": {"method": "verify_message", "verify_message": "我是老同学"}}],
         "next_cursor": ""}})
     tool = [c for c in build_tools({"admin_tools_enabled": True, "join_approval_enabled": True})
-            if c.name == "manage_qq_group_join_request"][0](ctx=FakeCtx(adapter5))
-    r = loop.run_until_complete(tool.execute(make_event(adapter5), action="list"))
+            if c.name == "manage_qq_group_admin"][0](ctx=FakeCtx(adapter5))
+    r = loop.run_until_complete(tool.execute(make_event(adapter5), action="join_list"))
     check("★ 加群申请列表可用（仅需管理员，非内邀）",
           "小王" in r and "主动申请" in r and "我是老同学" in r, r)
     check("列表给出审批所需的 member_id", "member_id=W1" in r, r)
