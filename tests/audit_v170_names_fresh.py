@@ -333,12 +333,40 @@ async def test_user_info_tool_updates_store():
     check("顺带写回通讯录（最新）", p.identities.lookup("qqo", "U1") == "资料里的新名")
 
 
+async def test_group_name_defaults_and_fair_queue():
+    print("\n[6] 群名 TTL 默认 1 分钟 / 补拉公平排序")
+    a, p = _fresh_plugin()
+    check("默认 group_name_ttl_minutes=1（1 分钟）", p.group_name_ttl_minutes == 1.0,
+          str(p.group_name_ttl_minutes))
+    check("群名缓存 ttl=60 秒", p.group_names.ttl == 60.0, str(p.group_names.ttl))
+    check("失败重试与 TTL 解耦（≥6 小时）", p.group_names.fail_retry >= 6 * 3600,
+          str(p.group_names.fail_retry))
+
+    # 三个群：G1 最久没更新，G2 新，G3 中等 → 排队顺序应是 G1, G3, G2
+    now = time.time()
+    p.group_names.remember("qqo", "G2", "群2")
+    p.group_names.remember("qqo", "G3", "群3")
+    p.group_names.remember("qqo", "G1", "群1")
+    p.group_names._names["qqo|G1"] = ("群1", now - 300)
+    p.group_names._names["qqo|G3"] = ("群3", now - 100)
+    p.group_names._names["qqo|G2"] = ("群2", now - 10)
+    # 让它们都 stale（把 ttl 临时调到 1 秒）
+    p.group_names.ttl = 1.0
+    order = []
+    p.group_names.schedule_fetch = lambda adapter, an, gid, client, logger, force=False: (
+        order.append(gid) or True)
+    a._group_reply_ids = {"G1": "x", "G2": "x", "G3": "x"}
+    p._prefetch_group_names(a, "qqo", a.client)
+    check("补拉按最久未更新优先（不饿死后面的群）", order == ["G1", "G3", "G2"], str(order))
+
+
 async def main():
     await test_button_and_lifecycle_names()
     await test_message_names_fresh()
     await test_group_name_ttl()
     await test_group_name_refresh_in_publish()
     await test_user_info_tool_updates_store()
+    await test_group_name_defaults_and_fair_queue()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1

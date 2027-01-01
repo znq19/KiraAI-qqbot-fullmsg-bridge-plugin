@@ -648,11 +648,11 @@ class QQOfficialGroupBridge(BasePlugin):
         # ---- 新增：群名 / markdown / 键盘 / 互动 / 群管理工具（默认全开） ----
         self.group_name_enabled = bool(basic.get("group_name_enabled", True))
         try:
-            self.group_name_ttl_hours = float(basic.get("group_name_ttl_hours", 24) or 0)
+            self.group_name_ttl_minutes = float(basic.get("group_name_ttl_minutes", 1) or 0)
         except (TypeError, ValueError):
-            self.group_name_ttl_hours = 24.0
-        if not (0.0 <= self.group_name_ttl_hours <= 720.0):
-            self.group_name_ttl_hours = 24.0
+            self.group_name_ttl_minutes = 1.0
+        if not (0.0 <= self.group_name_ttl_minutes <= 43200.0):
+            self.group_name_ttl_minutes = 1.0
         #: 把**已存在**会话的名字也补成中文（只改名字仍是 openid 的）
         self.backfill_session_titles = bool(basic.get("backfill_session_titles", True))
         self.markdown_enabled = bool(basic.get("markdown_enabled", True))
@@ -906,6 +906,8 @@ class QQOfficialGroupBridge(BasePlugin):
         self._sticker_holders: dict = {}
         #: 群名补拉的串行任务（避免一次排队太多撞接口限流）
         self._group_prefetch_task = None
+        #: 群名补拉日志的节流时间（默认 1 分钟 TTL 后每分钟都会补拉，别刷屏）
+        self._group_prefetch_log_at = 0.0
         #: ★ 本实例发起的「请重连」任务 —— terminate 时必须全部取消，
         #   否则每次重载都漏一个在跑（会让连接反复重连 ⇒ 消息重复）。
         self._reconnect_tasks: list = []
@@ -964,10 +966,12 @@ class QQOfficialGroupBridge(BasePlugin):
         #: 世代档案：适配器名 -> CoreProfile
         self.profiles: dict = {}
         #: 群名缓存（白名单接口，失败自动降级）
+        _gn_ttl = max(0.0, self.group_name_ttl_minutes * 60.0)      # 默认 1 分钟
         self.group_names = GroupInfoCache(
             path=_group_names_path() if self.group_name_enabled else None,
-            ttl=max(0.0, self.group_name_ttl_hours * 3600.0),
-            fail_retry=max(0.0, self.group_name_ttl_hours * 3600.0),
+            ttl=_gn_ttl,
+            # 失败重试与 TTL 解耦：最短 6 小时（避免 11253 时每分钟撞一次接口）
+            fail_retry=max(_gn_ttl, 6 * 3600.0),
         )
         #: 私聊流式消息管理器（官方能力；关掉后行为与从前完全一致）
         self.c2c_stream = C2CStreamManager(
@@ -3781,16 +3785,21 @@ class QQOfficialGroupBridge(BasePlugin):
                 candidates.update(str(k) for k in ids.keys() if k)
         if not candidates:
             return
-        # ★ 节流（官方群名接口限 30 QPM）：
+        # ★ 节流（官方群名接口限 30 QPS）：
         #   ① 单轮只排队 `_PREFETCH_BATCH` 个（其余交给后续巡检，15s 一轮）；
         #   ② 用一个**跨调用共享的**信号量把实际请求串起来 + 每个之间留间隔，
         #      避免「刚装插件时一次把几十个群全打出去」撞限流。
-        todo = [g for g in sorted(candidates)
+        todo = [g for g in candidates
                 if not self.group_names.has_failed(name, g)
                 and not (self.group_names.lookup(name, g)
                          and not self.group_names.is_stale(name, g))]
         if not todo:
             return
+        # 公平：最久没更新的排前面（避免群多时字母序靠前的总是抢先、后面的饿死）
+        try:
+            todo.sort(key=lambda g: self.group_names.last_updated(name, g))
+        except Exception:
+            todo.sort()
         batch = todo[: self._PREFETCH_BATCH]
         if self._group_prefetch_task is not None and not self._group_prefetch_task.done():
             # 上一批还没跑完：本轮先不排队，交给下一轮（15s 后）
@@ -3803,16 +3812,19 @@ class QQOfficialGroupBridge(BasePlugin):
             except Exception:
                 pass
         if pulled:
-            logger.info(
-                "[QQBOT-BRIDGE] %s: 已为 %d 个已知群排队补拉群名（分批进行，"
-                "避免撞接口限流；这样刚装插件/刚重启也能看到中文群名）",
-                name, pulled,
-            )
+            _now = time.monotonic()
+            if not self._group_prefetch_log_at or (_now - self._group_prefetch_log_at) > 300:
+                self._group_prefetch_log_at = _now
+                logger.info(
+                    "[QQBOT-BRIDGE] %s: 已为 %d 个已知群排队补拉/刷新群名（分批串行，"
+                    "避免撞接口限流；新装/重启能看到中文群名，群改名也会按 TTL 跟上）",
+                    name, pulled,
+                )
 
-    #: 群名接口官方限 **30 QPM** ⇒ 本地再保守一点，串行 + 间隔，
-    #: 避免"刚装插件时一次把几十个群全打出去"撞限流（那会被平台拒一整分钟）。
-    _PREFETCH_GAP = 0.4           # 每个群之间的最小间隔（秒）≈ 150 QPM 上限内
-    _PREFETCH_BATCH = 20          # 单轮最多排队多少个（其余留给后续巡检）
+    #: 群名接口官方限 **30 QPS**（2026-12 文档）⇒ 实际单飞串行 + 0.05s 间隔
+    #: （group_names._MIN_GAP）上限 ≈ 20/s，远低于限流；这里每 15s 巡检最多排队
+    #: `_PREFETCH_BATCH` 个（默认 1 分钟 TTL 时，200 个群可在一轮内全部刷新）。
+    _PREFETCH_BATCH = 200         # 单轮最多排队多少个（其余留给后续巡检）
 
     def _capability_of(self, adapter):
         """3.0 的会话级数据（如 `_group_reply_ids`）搬到了能力对象上。

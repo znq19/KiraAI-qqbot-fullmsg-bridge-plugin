@@ -35,7 +35,7 @@ _FETCH_TIMEOUT = 8.0
 #: 同一时间只允许 1 个请求在飞，且每个之间至少间隔 `_MIN_GAP` 秒（≈ 100 QPM 上限内）。
 #: 目的：即使上层一次排队几十个群（如刚装插件时补拉），也只是"慢慢拉完"，
 #: 绝不会撞平台限流被整分钟拒绝。
-_MIN_GAP = 0.6
+_MIN_GAP = 0.05
 _DEFAULT_MAX = 2000
 
 
@@ -107,6 +107,14 @@ class GroupInfoCache:
         name, _ts = item
         self._names.move_to_end(self._key(adapter, group_id))
         return name
+
+    def last_updated(self, adapter: str, group_id: str) -> float:
+        """上次写入/刷新时间戳（没有记录返回 0.0）——补拉排队用它做公平排序。"""
+        item = self._names.get(self._key(adapter, group_id))
+        try:
+            return float(item[1]) if item else 0.0
+        except Exception:
+            return 0.0
 
     def is_stale(self, adapter: str, group_id: str) -> bool:
         """缓存里的群名是否超过 TTL（需要后台刷新一次）。没有缓存返回 False。"""
