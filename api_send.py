@@ -496,7 +496,10 @@ class ApiSendPatcher:
             try:
                 result = await orig(*args, **kwargs)
             except Exception as exc:
-                if kwargs.get("suggest_prompt") and "suggest" in str(exc).lower():
+                _e = str(exc)
+                _is_sug_reject = ("suggest" in _e.lower()
+                                  or any(c in _e for c in ("304061", "22006", "340069")))
+                if kwargs.get("suggest_prompt") and _is_sug_reject:
                     fb = dict(kwargs)
                     fb.pop("suggest_prompt", None)
                     self.logger.warning(

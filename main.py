@@ -1529,7 +1529,7 @@ class QQOfficialGroupBridge(BasePlugin):
             session = getattr(event, "session", None)
             scope = "gm" if str(getattr(session, "session_type", "")) == "gm" else "dm"
             learned = []
-            if uid and name and not self._is_self_uid(uid):
+            if uid and name and name != uid and not self._is_self_uid(uid):
                 # ★ 稳态早退：通讯录里已经是这个名字 ⇒ 不写、不 dirty、不打日志
                 #   （这条钩子**每条 IM 消息**都会跑，必须极廉价）
                 _known = self.identities.remember(adapter_name, scope, uid, None)
@@ -1539,7 +1539,8 @@ class QQOfficialGroupBridge(BasePlugin):
             # 消息里 @ 到的人：pid → name（核心给的显示名）
             for ele in (getattr(msg, "chain", None) or []):
                 pid = str(getattr(ele, "pid", "") or getattr(ele, "user_id", "") or "")
-                nm = str(getattr(ele, "name", "") or "")
+                # 核心 At 元素的昵称字段是 nickname（旧代码只读 name ⇒ 永远学不到）
+                nm = str(getattr(ele, "nickname", "") or getattr(ele, "name", "") or "")
                 if pid and nm and not self._is_self_uid(pid):
                     self.identities.remember(adapter_name, "gm", pid, nm)
             # ★ 每个 uid 只打一次（原来"前 5 个之前每条消息都打"⇒ 刷屏 + ~100µs I/O）

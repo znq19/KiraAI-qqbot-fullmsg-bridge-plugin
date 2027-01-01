@@ -186,7 +186,7 @@ class IdentityStore:
         文档写"不含 @ 机器人自身"，但**实际会带**，形如
         ``{"id": "…", "is_you": true, "bot": true, "username": "香里"}``。
         所以这里**必须跳过 `is_you=True`** —— 否则机器人自己会被当成群成员
-        写进通讯录，`find_qq_group_member` 就会把机器人自己搜出来。
+        写进通讯录，`get_qq_user_info`（keyword 搜人）就会把机器人自己搜出来。
         （机器人自己的名字另有专门用途：`learn_self_from_mentions` 认自己。）
 
         :returns: 新学到/更新了几条。

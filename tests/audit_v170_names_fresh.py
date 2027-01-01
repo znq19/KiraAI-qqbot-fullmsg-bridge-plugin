@@ -413,6 +413,28 @@ async def test_rename_title_sync():
           str(mgr.updated))
 
 
+async def test_at_nickname_learning():
+    print("\n[8] @ 元素的昵称也学进通讯录（核心 At.nickname）")
+    a, p = _fresh_plugin()
+
+    class At:
+        pid = "AAA111"
+        nickname = "阿明"
+
+    ev = SimpleNamespace(
+        adapter=SimpleNamespace(name="qqo"),
+        session=SimpleNamespace(session_type="gm"),
+        message=SimpleNamespace(
+            sender=SimpleNamespace(user_id="U1", nickname="小华"),
+            message_id="M1", chain=[At()]),
+    )
+    p._learn_peer_from_event(ev)
+    check("sender 昵称被学进通讯录", p.identities.lookup("qqo", "U1") == "小华")
+    check("At.nickname 被学进通讯录（之前读错属性学不到）",
+          p.identities.lookup("qqo", "AAA111") == "阿明",
+          str(p.identities.lookup("qqo", "AAA111")))
+
+
 async def main():
     await test_button_and_lifecycle_names()
     await test_message_names_fresh()
@@ -421,6 +443,7 @@ async def main():
     await test_user_info_tool_updates_store()
     await test_group_name_defaults_and_fair_queue()
     await test_rename_title_sync()
+    await test_at_nickname_learning()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1
