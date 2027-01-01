@@ -1192,6 +1192,98 @@ async def _guard_upload(route, args, body, kwargs, orig, logger, plugin):
     return await orig(route, *args, **kwargs)
 
 
+#: 本地文件超过这个大小必须走分片上传（官方：base64 直传上限 5MB）
+_CHUNK_THRESHOLD = 4_500_000
+
+
+def _mime_for_upload(file_type: int, data: bytes, name: str) -> str:
+    if file_type == FT_IMAGE:
+        fmt = sniff_image_format(data)
+        return {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp"}.get(
+                    fmt or "", "application/octet-stream")
+    if file_type == FT_VIDEO:
+        return "video/mp4"
+    if file_type == FT_RECORD:
+        return "audio/silk"
+    return "application/octet-stream"
+
+
+async def _chunked_upload(api, target_id, is_group: bool, data: bytes, name: str,
+                          file_type: int, logger: Any = None):
+    """>4.5MB 本地媒体走官方分片上传（upload_prepare → PUT → part_finish → 合并）。"""
+    import hashlib
+
+    import aiohttp
+    from botpy.http import Route
+
+    size = len(data)
+    name = name or "file.bin"
+    md5 = hashlib.md5(data).hexdigest()
+    sha1 = hashlib.sha1(data).hexdigest()
+    md5_10m = hashlib.md5(data[:10002432]).hexdigest()
+    if is_group:
+        prep_route = Route("POST", "/v2/groups/{group_id}/upload_prepare",
+                           group_id=target_id)
+        finish_route = Route("POST", "/v2/groups/{group_id}/upload_part_finish",
+                             group_id=target_id)
+        files_route = Route("POST", "/v2/groups/{group_openid}/files",
+                            group_openid=target_id)
+    else:
+        prep_route = Route("POST", "/v2/users/{user_id}/upload_prepare",
+                           user_id=target_id)
+        finish_route = Route("POST", "/v2/users/{user_id}/upload_part_finish",
+                             user_id=target_id)
+        files_route = Route("POST", "/v2/users/{openid}/files", openid=target_id)
+    prep = await api._http.request(prep_route, json={
+        "file_type": int(file_type), "file_size": str(size), "file_name": name,
+        "md5": md5, "sha1": sha1, "md5_10m": md5_10m,
+    })
+    if not isinstance(prep, dict):
+        return None
+    upload_id = prep.get("upload_id")
+    parts = prep.get("parts") or []
+    if not upload_id or not isinstance(parts, list) or not parts:
+        if logger is not None:
+            logger.warning("[QQBOT-BRIDGE] 分片预上传没有返回 upload_id/parts，改走直传")
+        return None
+    ordered = [p for p in parts if isinstance(p, dict) and p.get("index") is not None]
+    ordered.sort(key=lambda p: int(p.get("index")))
+    ctype = _mime_for_upload(file_type, data, name)
+    offset = 0
+    async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=180)) as sess:
+        for part in ordered:
+            idx = int(part.get("index"))
+            purl = part.get("presigned_url")
+            bsize = int(part.get("block_size") or 0)
+            if not purl:
+                continue
+            chunk = data[offset:offset + bsize] if bsize > 0 else data[offset:]
+            if not chunk:
+                break
+            offset += len(chunk)
+            async with sess.put(purl, data=chunk,
+                                headers={"Content-Type": ctype}) as resp:
+                if resp.status >= 300:
+                    raise RuntimeError(f"COS PUT returned HTTP {resp.status}")
+            await api._http.request(finish_route, json={
+                "upload_id": upload_id, "part_index": idx,
+                "block_size": str(len(chunk)),
+                "md5": hashlib.md5(chunk).hexdigest(),
+            })
+    if offset != size:
+        raise RuntimeError(f"chunk incomplete ({offset}/{size})")
+    merged = await api._http.request(files_route, json={
+        "file_type": int(file_type), "srv_send_msg": False,
+        "file_name": name, "url": "", "upload_id": upload_id,
+    })
+    if logger is not None:
+        logger.info("[QQBOT-BRIDGE] 大文件（%d 字节）已走分片上传（file_type=%s）",
+                    size, file_type)
+    return merged
+
+
 def install(holder: Any, client: Any, logger: Any = None, plugin: Any = None) -> bool:
     """把 `holder._upload_file` 换成「类型更准」的版本。幂等。
 
@@ -1258,6 +1350,24 @@ def install(holder: Any, client: Any, logger: Any = None, plugin: Any = None) ->
         want = classify(media_element)
         if want is None:
             _maybe_log_audio_as_file(media_element, logger)
+            # ★ 官方：base64 直传上限 5MB；本地 Image/File/Sticker 超过阈值时
+            #   必须走分片上传（upload_prepare/part_finish），否则平台必拒。
+            try:
+                if getattr(media_element, "file_type", None) != "url":
+                    _p = await media_element.to_path()
+                    if _p and os.path.isfile(_p) and os.path.getsize(_p) > _CHUNK_THRESHOLD:
+                        _data = await asyncio.to_thread(Path(_p).read_bytes)
+                        _nm = _guess_name(media_element) or os.path.basename(_p)
+                        _nm_t = type(media_element).__name__
+                        _ft = FT_IMAGE if _nm_t in ("Image", "Sticker") else FT_FILE
+                        _res = await _chunked_upload(
+                            api, target_id, is_group, _data, _nm, _ft, logger)
+                        if _res:
+                            return _res
+            except Exception as _exc:  # noqa: BLE001
+                if logger is not None:
+                    logger.debug("[QQBOT-BRIDGE] 大文件分片兜底失败（回退核心直传）: %s: %s",
+                                 type(_exc).__name__, str(_exc)[:120])
             return await _orig(target_id, media_element, is_group)
         try:
             return await _upload(target_id, media_element, is_group, want)
@@ -1422,6 +1532,18 @@ def install(holder: Any, client: Any, logger: Any = None, plugin: Any = None) ->
         if file_type == FT_IMAGE:
             _up_name = _image_upload_name(data, _up_name)
         _ = _img_mode
+        # ★ 官方：base64 直传上限 5MB；超过必须走分片上传（upload_prepare/part_finish）
+        if len(data) > _CHUNK_THRESHOLD:
+            try:
+                chunked = await _chunked_upload(
+                    api, target_id, is_group, data, _up_name, file_type, logger)
+                if chunked:
+                    return chunked
+            except Exception as exc:  # noqa: BLE001
+                if logger is not None:
+                    logger.warning(
+                        "[QQBOT-BRIDGE] 大文件分片上传失败（%s: %s）—— 回退直传（>5MB 可能被平台拒）",
+                        type(exc).__name__, str(exc)[:160])
         payload: dict = {
             "file_type": file_type,
             "file_data": base64.b64encode(data).decode("ascii"),

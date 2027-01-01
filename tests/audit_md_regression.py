@@ -90,8 +90,8 @@ def main():
     check("★ 也设了 PENDING_KB", "PENDING_KB.set(" in seg)
     check("★ 有 reset（不污染后续调用）",
           "PENDING_MD.reset(" in seg and "PENDING_KB.reset(" in seg)
-    check("★ 提取用的是 split_markdown_and_keyboard",
-          "split_markdown_and_keyboard(send_message_obj)" in seg)
+    check("★ 提取用的是 split_outgoing_markers（markdown/keyboard/card/suggest）",
+          "split_outgoing_markers(send_message_obj)" in seg)
     # ★★★ 3.0 落点：框架走的是 capability._send_message，不是 adapter._send_message
     #     （漏了这条 = 3.0 上整个补丁是空操作，用户看到 [Unsupported message element]）
     check("★★ 补丁会去找能力对象的 _send_message（3.0 落点）",

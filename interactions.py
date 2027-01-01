@@ -283,11 +283,23 @@ class InteractionBridge:
         except Exception as exc:                     # noqa: BLE001
             self.logger.debug("[QQBOT-BRIDGE] 补全点击者信息失败（忽略）: %s", exc)
 
+        _ada = None
+        try:
+            for _n, _a in self.plugin._find_adapters():
+                try:
+                    if _a.get_client() is client:
+                        _ada = _a
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            _ada = None
         self.plugin.publish_synthetic_event(
             target_id=target_id,
             sender_id=sender_id,
             is_group=is_group,
             text=text,
+            adapter=_ada,
         )
 
     async def _ack(self, client: Any, interaction_id: str) -> bool:

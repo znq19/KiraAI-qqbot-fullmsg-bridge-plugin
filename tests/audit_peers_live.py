@@ -25,7 +25,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
-CORE = pathlib.Path(os.environ.get("KIRA_CORE", "/var/minis/shared/kira_up"))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+try:
+    from _env import core_root as _CORE_ROOT, peers as _PEERS_DIR, peers_dir as _PEERS2_DIR
+    CORE = pathlib.Path(str(_CORE_ROOT("3")))
+    _PD = _PEERS_DIR()
+    _PD2 = _PEERS2_DIR()
+except Exception:
+    CORE = pathlib.Path("/var/minis/shared/kira357")
+    _PD = pathlib.Path("/var/minis/shared/peers")
+    _PD2 = pathlib.Path("/var/minis/shared/peers2")
 for path in (str(CORE), str(ROOT), str(HERE)):
     if path not in sys.path:
         sys.path.insert(0, path)
@@ -33,11 +43,11 @@ for path in (str(CORE), str(ROOT), str(HERE)):
 (ROOT / "data").mkdir(parents=True, exist_ok=True)
 
 PEERS = [
-    ("accelerator", pathlib.Path("/var/minis/shared/peer_plugins/compat_accelerator")),
-    ("xml_tag_fixer", pathlib.Path("/var/minis/shared/peer_plugins/compat_xml_tag_fixer")),
-    ("session_merger", pathlib.Path("/var/minis/shared/peer_plugins/compat_session_merger")),
-    ("sustained", pathlib.Path("/var/minis/shared/peer_plugins/compat_sustained_chat")),
-    ("zchat", pathlib.Path("/var/minis/shared/peers2/zchat")),
+    ("accelerator", _PD / "compat_accelerator"),
+    ("xml_tag_fixer", _PD / "compat_xml_tag_fixer"),
+    ("session_merger", _PD / "compat_session_merger"),
+    ("sustained", _PD / "compat_sustained_chat"),
+    ("zchat", (_PD2 / "zchat") if (_PD2 / "zchat").exists() else (_PD2 / "sustained")),
 ]
 
 PASS = FAIL = 0

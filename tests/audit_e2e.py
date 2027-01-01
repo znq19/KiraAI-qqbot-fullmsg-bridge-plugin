@@ -119,6 +119,10 @@ async def main():
                     "group_member_num": 42}
 
     a3.client.api._http = OkHTTP()
+    # 隔离：前面的链路/其它测试可能留下 G1 的缓存或失败记忆；这里模拟"接口可用、缓存为空"
+    p3.group_names.path = None
+    p3.group_names._names.clear()
+    p3.group_names.clear_failed("qqo", "G1")
     p3.group_names.schedule_fetch(a3, "qqo", "G1", a3.client, bridge_main.logger)
     await asyncio.sleep(0.3)
     check("3a 群名已进缓存", p3.group_names.lookup("qqo", "G1") == "读书分享会")

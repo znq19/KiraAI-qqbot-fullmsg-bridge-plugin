@@ -106,7 +106,7 @@ _gg = open(_os.path.join(str(_BR()), "group_names.py"), encoding="utf-8").read()
 check("★ 群名缓存有 title_dirty 通知（供巡检回填）",
       "_title_dirty" in _gg and "def consume_title_dirty" in _gg)
 _ss = open(_os.path.join(str(_BR()), "v3_support.py"), encoding="utf-8").read()
-check("★★ v3 摄入旁听里踢「输入中」", "_typing_early(message)" in _ss)
+check("★★ v3 摄入旁听里踢「输入中」", "_typing_early(_st, message)" in _ss or "_typing_early(message)" in _ss)
 _ia = open(_os.path.join(str(_BR()), "interactions.py"), encoding="utf-8").read()
 check("★ 互动事件：认 botpy 的 Interaction 对象", "botpy 的 Interaction 对象" in _ia)
 _rc = open(_os.path.join(str(_BR()), "rich_content.py"), encoding="utf-8").read()

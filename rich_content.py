@@ -158,6 +158,103 @@ class KeyboardMarker(_TEXT_BASE):  # type: ignore[misc]
         return "[Keyboard]"
 
 
+class CardMarker(_TEXT_BASE):  # type: ignore[misc]
+    """一条图文卡片（msg_type=8 / type=tuwen）载荷。"""
+
+    if ElementType is not None:
+        type = ElementType.Text
+    else:  # pragma: no cover
+        type = None
+
+    def __init__(self, card: dict):
+        _init_text(self, KB_TEXT_PLACEHOLDER)
+        self.card = card
+
+    @property
+    def repr(self) -> str:
+        return "[Card]"
+
+class SuggestMarker(_TEXT_BASE):  # type: ignore[misc]
+    """单聊自动建议（suggest_prompt）载荷：最多 3 条、每条 ≤20 汉字。"""
+
+    if ElementType is not None:
+        type = ElementType.Text
+    else:  # pragma: no cover
+        type = None
+
+    def __init__(self, suggestions: list):
+        _init_text(self, KB_TEXT_PLACEHOLDER)
+        self.suggestions = list(suggestions)
+
+    @property
+    def repr(self) -> str:
+        return "[Suggest]"
+
+def validate_card(raw: str = "", attrs: Optional[dict] = None) -> Optional[dict]:
+    """校验图文卡片（msg_type=8, type=tuwen）。
+
+    支持 JSON 文本（<card>{...}</card>）或属性写法
+    （<card title="..." description="..." url="https://..." pic_url="https://..."/>）。
+    """
+    data: dict = {}
+    text = (raw or "").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+    for key in ("title", "description", "url", "pic_url"):
+        val = (attrs or {}).get(key)
+        if val and key not in data:
+            data[key] = str(val)
+    if isinstance(data.get("content"), dict):
+        inner = data["content"]
+        for key in ("title", "description", "url", "pic_url"):
+            if key not in data and key in inner:
+                data[key] = inner[key]
+    title = str(data.get("title") or "").strip()
+    desc = str(data.get("description") or "").strip()
+    url = str(data.get("url") or "").strip()
+    pic = str(data.get("pic_url") or "").strip()
+    if not title or len(title) > 50:
+        return None
+    if not desc or len(desc) > 200:
+        return None
+    if not url.startswith("https://") or len(url) > 1024:
+        return None
+    if pic and (not pic.startswith("https://") or len(pic) > 1024):
+        return None
+    content = {"title": title, "description": desc, "url": url}
+    if pic:
+        content["pic_url"] = pic
+    return {"type": "tuwen", "content": content}
+
+def validate_suggest(value: str = "", attrs: Optional[dict] = None) -> list:
+    """校验自动建议：≤3 条、每条 ≤20 个字符、非空。"""
+    items: list = []
+    text = (value or "").strip()
+    if text:
+        parts = re.split(r"[|\n]+", text)
+        items.extend(p.strip() for p in parts if p and p.strip())
+    for key in ("items", "suggestions"):
+        val = (attrs or {}).get(key)
+        if isinstance(val, str) and val.strip():
+            items.extend(p.strip() for p in re.split(r"[|\n]+", val) if p.strip())
+    out: list = []
+    seen = set()
+    for item in items:
+        if not item or len(item) > 20:
+            continue
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+        if len(out) >= 3:
+            break
+    return out
+
 def strip_kb_placeholder(text: Any) -> str:
     """去掉键盘元素留下的零宽占位（发送侧把正文转成 markdown 时用）。"""
     return str(text or "").replace(KB_TEXT_PLACEHOLDER, "").strip()
@@ -367,27 +464,15 @@ def looks_like_markdown(text: str) -> bool:
     return False
 
 
-def split_markdown_and_keyboard(chain) -> tuple[Optional[str], Optional[dict], bool]:
-    """扫描一条消息链，取出 markdown 正文与键盘载荷。
+def split_outgoing_markers(chain):
+    """扫描一条消息链，取出 markdown / 键盘 / 图文卡片 / 自动建议。
 
-    返回 ``(markdown_text, keyboard, changed)``。
-
-    * `markdown_text`：把 `MarkdownText` 与普通 `Text` 按原顺序拼起来
-      （这样"<text>前面</text><markdown>## 标题</markdown>"也成立）；
-    * `keyboard`：取第一个 `KeyboardMarker`（一条消息只支持一个键盘）；
-    * `changed`：是否真的提取到了东西 —— 只有 True 时才需要走 markdown 分支。
-
-    ★ 两个「容错补救」（2026-10-07 用户实测踩到）：
-
-    1. **标签被转义**：正文写着 `&lt;markdown&gt;…&lt;/markdown&gt;`
-       ⇒ 剥掉这层壳（`unwrap_markdown_tags`），否则整条 md 不渲染；
-    2. **该走 md 却写在 text 里**：剥掉壳之后，如果这段正文明显是 markdown
-       （标题/列表/图片/引用/加粗）而模型只用了 `<text>` 标签，
-       **就按 markdown 发** —— 否则用户看到的是满屏 `#` 和 `-`。
-       （判据卡得比较紧，只认明确特征，避免误伤普通聊天。）
+    返回 ``(markdown_text, keyboard, card, suggestions, changed)``。
     """
     md_parts: list = []
     keyboard = None
+    card = None
+    suggestions: list = []
     has_md = False
     text_pool: list = []
     for ele in chain or []:
@@ -397,6 +482,12 @@ def split_markdown_and_keyboard(chain) -> tuple[Optional[str], Optional[dict], b
         elif isinstance(ele, KeyboardMarker):
             if keyboard is None:
                 keyboard = ele.keyboard
+        elif isinstance(ele, CardMarker):
+            if card is None:
+                card = ele.card
+        elif isinstance(ele, SuggestMarker):
+            if not suggestions:
+                suggestions = list(ele.suggestions)
         else:
             text = getattr(ele, "text", None)
             if isinstance(text, str) and text:
@@ -406,7 +497,7 @@ def split_markdown_and_keyboard(chain) -> tuple[Optional[str], Optional[dict], b
 
     md_text = "".join(md_parts).strip() if has_md else None
 
-    # ★ 补救 2：模型只用了 <text>，但内容明显是 markdown ⇒ 也按 md 发
+    # 补救：模型只用了 <text>，但内容明显是 markdown ⇒ 也按 md 发
     if md_text is None and text_pool:
         joined = "".join(text_pool).strip()
         if looks_like_markdown(joined):
@@ -415,7 +506,13 @@ def split_markdown_and_keyboard(chain) -> tuple[Optional[str], Optional[dict], b
 
     if md_text and len(md_text) > MAX_MARKDOWN_CHARS:
         md_text = md_text[:MAX_MARKDOWN_CHARS]
-    return md_text, keyboard, bool(has_md or keyboard)
+    return md_text, keyboard, card, suggestions, bool(has_md or keyboard or card or suggestions)
+
+
+def split_markdown_and_keyboard(chain) -> tuple[Optional[str], Optional[dict], bool]:
+    """兼容旧签名：返回 ``(markdown_text, keyboard, changed)``。"""
+    md_text, keyboard, _card, _suggest, changed = split_outgoing_markers(chain)
+    return md_text, keyboard, changed
 
 
 # --------------------------------------------------------------------------- #
@@ -429,7 +526,21 @@ MARKDOWN_TAG_DESCRIPTION = (
     "★ 平台**不支持任何 HTML 标签**（<audio> <video> <img> <div> 等会显示成文字）；"
     "音频/视频一律给**可点击直链** `[▶ 播放](https://…/a.mp3)`（用标签包也不会出声，直链是唯一可行做法）。"
     "★ 图片写成 `![描述](图片地址)`（系统会自动转成公网地址）。"
-    "★ 不要手写 <qqbot-at-user> 之类平台标记，系统自动处理 @。"
+    "★ 不要手写 <qqbot-at-user>/<qqbot-at-everyone> 之类平台标记，系统自动处理 @。"
+    "★ 官方指令标签可直接写进 markdown：<qqbot-cmd-enter text=\"xxx\" />（回车指令，点击即发送，仅单聊）、"
+    "<qqbot-cmd-input text=\"xxx\" show=\"xxx\" reference=\"false\" />（参数指令，点击插入输入框）。"
+)
+CARD_TAG_DESCRIPTION = (
+    "<card>图文卡片</card> 或 <card title=\"…\" description=\"…\" url=\"https://…\" pic_url=\"https://…\" />："
+    "发一张带图片/标题/描述/链接的图文卡片（QQ 里显示为可点击卡片）。"
+    "标题 1-50 字、描述 1-200 字、url 与 pic_url 必须 https。"
+    "★ 卡片是独立消息类型：同一条 <msg> 里不要再混 <text>/<markdown>（会被忽略）；"
+    "没有图片时可不填 pic_url。"
+)
+SUGGEST_TAG_DESCRIPTION = (
+    "<suggest>选项A|选项B|选项C</suggest>：仅单聊生效，在消息上方给用户显示最多 3 个可点的「建议回复」"
+    "（每条 ≤20 字，用户点一下即作为用户消息发回）。只对单聊的文本/Markdown 消息有效，群聊自动忽略。"
+    "可选项，不是每条都要加。"
 )
 KEYBOARD_TAG_DESCRIPTION = (
     "<keyboard>JSON</keyboard> 在消息**最底部**挂一排按钮（不能写进 md 正文）。"

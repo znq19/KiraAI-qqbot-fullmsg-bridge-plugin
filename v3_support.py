@@ -1,36 +1,48 @@
-"""KiraAI 3.0 专属的增量增强（不重复造核心已有的事件）。
+"""KiraAI 3.x 专属的增量增强（不重复造核心已有的事件）。
 
-3.0 已经把"全量群消息 / 真昵称 / @ 解析 / 引用收发 / 去重 / 富内容归一化"全做完了，
-所以这里**只做核心没做的两件小事**，且都在事件发布前的一瞬间完成：
+3.x 已把"全量群消息 / 真昵称 / @ 解析 / 引用收发 / 去重 / 富内容归一化"全做完，
+这里只做核心没做的部分，且都在事件发布前的一瞬间完成：
 
-1. **群名**：3.0 依旧写 `Group(group_id=target_id, group_name=target_id)`。
-   在 `adapter.publish` 上包一层，命中本地缓存就把 `group_name` 换成中文名
-   （`Session.session_title` 直接取它，所以 WebUI 会话列表会跟着变中文）。
+1. **群名**：核心写 ``group_name=openid``；这里命中缓存就换成中文名（miss 时立刻
+   排队补拉，非阻塞），并把 ``session.session_title`` 同步改掉。
+2. **引用机器人自己发的消息 = 被唤醒**（3.x 原判据只认内存里发过的消息）。
+3. **私聊昵称**：核心 ``parser.nickname()`` 只读 ``author.username``，取不到就退回
+   openid；这里在事件没带名字时查通讯录（只存 username）。
+4. **戳一戳（message_type=104）**：把官方 nudge 原地转成 OneBot 同款 notice；
+   若核心已原生处理（事件已是 notice，如 PR #602）→ **不转换、不重发**，只做
+   同事件增强（OneBot 兼容 raw / 真实 action / group_nickname / bot 过滤）。
+5. **群昵称**：把 ``author.member_nickname`` 填进 ``sender.group_nickname``
+   （独立字段，绝不覆盖 ``nickname``）。
+6. **被动回复窗口**：官方已 60 分钟 / 管理员 50 次；核心还是 300 秒 / 5 次 ——
+   仅在核心仍是旧值时打补丁（自检让位）。
 
-2. **「引用机器人自己发的消息 = 被唤醒」的持久判据**：
-   3.0 的判据是 `(is_group, target_id, quoted_id) in self._sent_message_ids` ——
-   **纯内存**。实测：重启后同一条引用 → `is_mentioned=False`（不唤醒）；
-   别名 LRU 淘汰后同样失效。
-   bridge 补的判据读的是**原始 payload**（被引用消息的 `author.bot` + 机器人昵称），
-   是平台下发的事实，**重启后依然成立**（2.x 实测 `is_mentioned=True`）。
-
-为什么挂在 `_is_self_quote` 而不是 `publish`
-----------------------------------------
-`is_mentioned` 是在 `_handle_message` 里**算好写进事件**的，publish 时再去翻链已经
-拿不到被引用消息的作者（3.0 的 `Reply` 元素只保留 display_id + 内容链，作者被丢了）。
-而 `_is_self_quote(message, is_group, target_id)` 是能力对象上的方法，
-`_handle_message` 正好会调它 —— 在这里补判据既精准又零开销。
+所有状态按适配器隔离（多官 bot 部署不会串号）；所有补丁可逆。
 """
 
 from __future__ import annotations
 
+import contextvars
+import inspect
+import time
 from typing import Any
 
-#: 标记：确保我们只包装一次
+from nudge import (
+    RESULT_DROP,
+    RESULT_NATIVE,
+    RESULT_SKIP,
+    apply_nudge_event,
+    parse_nudge,
+)
+
 _PUBLISH_MARK = "_kira_bridge_publish"
 _QUOTE_MARK = "_kira_bridge_selfquote"
 _HANDLE_MARK = "_kira_bridge_handle"
 _NICK_MARK = "_kira_bridge_nickname"
+_REPLY_MARK = "_kira_bridge_reply_window"
+
+#: 当前正在处理的原始入站消息（供 publish 包装器读 nudge / member_nickname）
+_PENDING_MSG: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar(
+    "qqbot_bridge_pending_msg", default=None)
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -39,62 +51,85 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
+def _guess_event_name(message: Any, is_group: bool, force_mention: bool) -> str:
+    if not is_group:
+        return "c2c_message_create"
+    return "group_at_message_create" if force_mention else "group_message_create"
+
+
 class V3Enhancer:
-    """3.0 下的两处增量补丁（幂等、可还原）。"""
+    """3.x 下的增量补丁（幂等、可还原、按适配器隔离状态）。"""
 
     def __init__(self, plugin: Any, logger: Any):
         self.plugin = plugin
         self.logger = logger
-        self._patched: dict = {}      # name -> {"adapter":…, "im":…, "publish":orig, "quote":orig}
-        self._logged = {"group": False, "quote": False}
+        self._patched: dict = {}      # name -> state dict
+        self._logged = {
+            "group": False, "quote": False, "nudge_native": False,
+            "reply_window": False, "group_fetch": False,
+        }
 
     # ------------------------------------------------------------------ #
     def install(self, adapter: Any, name: str, profile: Any) -> bool:
         im = profile.im_capability
         if im is None:
             return False
-        # ★ 通讯录的 key 必须与 **2.x 那条路径**（`str(adapter.info.name)`）完全一致，
-        #   否则"群里学到的名字"和"私聊要读的名字"会落在两个 bucket 里，
-        #   跨场景共享就静默失效了。
-        self._adapter = adapter                        # ★ 供「输入中提前发」用
-        self._im = im                                  # ★ 引用索引 / 自引用判据用
-        self._adapter_name = str(
-            getattr(getattr(adapter, "info", None), "name", "") or name
-        )
+        enhancer = self
         state = self._patched.get(name)
         if state is not None and state.get("adapter") is adapter:
             return False
         if state is not None:
             self.restore(name)
 
-        original_publish = getattr(adapter, "publish", None)
-        original_quote = getattr(im, "_is_self_quote", None)
-        enhancer = self
+        adapter_name = str(getattr(getattr(adapter, "info", None), "name", "") or name)
+        self._adapter = adapter
+        self._im = im
+        self._adapter_name = adapter_name
+        st: dict = {
+            "adapter": adapter,
+            "im": im,
+            "adapter_name": adapter_name,
+            "name": name,
+        }
 
-        # ---- ① publish：换群名 ----
+        # ---- ① publish：群名 / 群昵称 / 戳一戳 ----
+        original_publish = getattr(adapter, "publish", None)
         if callable(original_publish) and not getattr(original_publish, _PUBLISH_MARK, False):
-            def publish(event, _orig=original_publish):
+            def publish(event, _orig=original_publish, _st=st):
                 try:
-                    enhancer._fill_group_name(event)
+                    enhancer._fill_group_name(_st, event)
                 except Exception:
                     pass
+                try:
+                    enhancer._fill_group_nickname(event)
+                except Exception:
+                    pass
+                drop = False
+                try:
+                    drop = enhancer._apply_nudge(_st, event) == RESULT_DROP
+                except Exception:
+                    drop = False
+                if drop:
+                    return None
                 return _orig(event)
 
             setattr(publish, _PUBLISH_MARK, True)
             adapter.publish = publish
+            st["publish"] = publish
         else:
-            publish = original_publish
+            st["publish"] = original_publish
 
         # ---- ② _is_self_quote：引用机器人 = 被唤醒（重启后仍成立）----
+        original_quote = getattr(im, "_is_self_quote", None)
         if callable(original_quote) and not getattr(original_quote, _QUOTE_MARK, False):
-            def is_self_quote(message, is_group, target_id, _orig=original_quote):
+            def is_self_quote(message, is_group, target_id, _orig=original_quote, _st=st):
                 try:
                     if _orig(message, is_group, target_id):
                         return True
                 except Exception:
                     return False
                 try:
-                    result = enhancer._quoted_is_self(message, is_group, target_id)
+                    result = enhancer._quoted_is_self(_st, message, is_group, target_id)
                     if result and not enhancer._logged["quote"]:
                         enhancer._logged["quote"] = True
                         enhancer.logger.info(
@@ -107,144 +142,161 @@ class V3Enhancer:
 
             setattr(is_self_quote, _QUOTE_MARK, True)
             im._is_self_quote = is_self_quote
+            st["quote"] = is_self_quote
         else:
-            is_self_quote = original_quote
+            st["quote"] = original_quote
 
-        # ---- ③ _handle_message：**只旁听学昵称**（不接管、不造事件、不改行为）----
-        #
-        #   ★ 为什么需要（用户反馈「私聊昵称又变回 hex 了」）：
-        #     QQ 官方 API 里 **C2C（私聊）的 `author.username` 恒为空**，
-        #     而**群消息是带 username 的**。3.0 核心的 `nickname()` 只从
-        #     `author.username` 取，取不到就**回退成 user_id**（那串 hex）
-        #     ⇒ 私聊里就显示 hex。
-        #
-        #     我们的 `IdentityStore` 本来就是为这件事写的（跨场景共享：
-        #     群里认识过的人，私聊也认得），但它的「学习入口」挂在
-        #     **2.x 的事件处理**里 —— 而 3.0 上我们**不接管事件**
-        #     ⇒ 学不到 ⇒ 私聊一直是 hex。
-        #
-        #   ★ 做法：包一层 `_handle_message`（群聊/私聊的**统一入口**），
-        #     在**调用原方法之前**顺手把 `author.username` 记进 IdentityStore。
-        #     不接管、不造事件、不改任何返回值 —— 纯粹"旁听"。
+        # ---- ③ _handle_message：旁听（学昵称 / 记 nudge / 群友互戳 env）----
         original_handle = getattr(im, "_handle_message", None)
         if callable(original_handle) and not getattr(original_handle, _HANDLE_MARK, False):
             async def handle(message, is_group, force_mention, *args,
-                             _orig=original_handle, **kwargs):
-                # ★ v1.6.48：签名**原样透传**（核心给 _handle_message 加参数也不会炸）
+                             _orig=original_handle, _st=st, **kwargs):
+                # ★ 签名原样透传（核心给 _handle_message 加参数也不会炸）
+                info = None
+                # 先做极便宜的 104 判断（普通消息在此返回，零额外开销）
+                if (getattr(enhancer.plugin, "nudge_enabled", True)
+                        and _field(message, "message_type") in (104, "104")):
+                    try:
+                        self_ids = enhancer._self_ids(_st, message, is_group)
+                        info = parse_nudge(message, is_group, self_ids)
+                    except Exception:
+                        info = None
+                token = _PENDING_MSG.set({
+                    "message": message,
+                    "nudge": info,
+                    "is_group": bool(is_group),
+                    "event_name": _guess_event_name(message, is_group, bool(force_mention)),
+                })
                 try:
-                    enhancer._learn_nickname(message, is_group)
-                except Exception:
-                    pass                       # 学不到昵称绝不影响消息处理
-                result = await _orig(message, is_group, force_mention,
-                                     *args, **kwargs)
-                # ★★ 2026-10-10（用户要求）：「输入中」提到**消息刚到时**发 ——
-                #   核心有**合并缓冲**（把连发的几条合成一轮），旧挂点要等缓冲结束、
-                #   模型真正开始才发 ⇒ 感觉慢半拍。这里消息一落地就踢一脚
-                #   （单聊 + 已有入站 msg_id 才发；50 秒防抖 + 每 msg_id 帧数上限兜底）。
-                try:
+                    try:
+                        enhancer._learn_nickname(_st, message, is_group)
+                    except Exception:
+                        pass
                     if not is_group:
-                        enhancer._typing_early(message)
-                except Exception:
-                    pass                       # 绝不影响消息处理
-                return result
+                        try:
+                            _au = _field(message, "author") or {}
+                            _uid = str(_field(_au, "user_openid") or _field(_au, "id") or "")
+                            if _uid:
+                                enhancer.plugin._note_inbound_dm(_uid)
+                        except Exception:
+                            pass
+                    # C2C 戳一戳不踢「输入中」（它不是"用户在打字"）
+                    try:
+                        if not is_group and not info:
+                            enhancer._typing_early(_st, message)
+                    except Exception:
+                        pass
+                    # 群友互戳：在核心之前收集（原生可能直接丢弃该事件）
+                    # 仅 env 模式收集（context/notice 模式会自己投递消息，避免重复）
+                    try:
+                        if (info and not info.get("to_self") and not info.get("bot_sender")
+                                and str(getattr(enhancer.plugin, "nudge_others_mode",
+                                                "env") or "env").lower() == "env"):
+                            enhancer._collect_others_nudge(_st, message, info, is_group)
+                    except Exception:
+                        pass
+                    return await _orig(message, is_group, force_mention, *args, **kwargs)
+                finally:
+                    try:
+                        _PENDING_MSG.reset(token)
+                    except Exception:
+                        pass
 
             setattr(handle, _HANDLE_MARK, True)
             im._handle_message = handle
+            st["handle"] = handle
         else:
-            handle = original_handle
+            st["handle"] = original_handle
 
-        # ---- ④ parser.nickname：**私聊显示真昵称**（用户反馈「私聊还是 hex」）----
-        #
-        #   ★ 为什么光"学"不够（v1.6.0 的缺口，用户实测没生效）：
-        #     ③ 只是把群里的 `author.username` **记进** `IdentityStore`；
-        #     而 **3.0 显示昵称的唯一路径**是核心的
-        #     `QQOfficialMessageParser.nickname()` —— 它只读事件自带的
-        #     `author.username`，读不到就 `return user_id`（那串 hex）。
-        #     ⇒ 我们写进通讯录的名字，**根本没人读** ⇒ 私聊一直是 hex。
-        #
-        #   ★ 做法：包一层 parser 实例的 `nickname`。规则只有一条 ——
-        #     **事件没带名字时，才去通讯录里按 openid 找**（群里认识过的人）。
-        #     找到就借核心自己的实现把名字写回它的缓存（`_names`），
-        #     这样 `content_elements()` 里渲染 @ 时也能拿到同一个名字。
-        #
-        #   不接管、不造事件、不改任何其它字段 —— 纯"补一个来源"。
+        # ---- ④ parser.nickname：私聊显示真昵称 ----
         parser = getattr(im, "_parser", None)
         original_nick = getattr(parser, "nickname", None) if parser is not None else None
-        nickname_holder = None
         if (parser is not None and callable(original_nick)
                 and not getattr(original_nick, _NICK_MARK, False)):
-            def nickname(is_group, target_id, author, user_id, _orig=original_nick):
+            def nickname(is_group, target_id, author, user_id, _orig=original_nick, _st=st):
                 try:
                     raw = _field(author, "username")
                     if not (isinstance(raw, str) and raw.strip()):
                         store = getattr(enhancer.plugin, "identities", None)
                         if store is not None:
-                            learned = store.lookup(enhancer._adapter_name, str(user_id or ""))
+                            learned = store.lookup(_st["adapter_name"], str(user_id or ""))
                             if learned and str(learned).strip() != str(user_id):
-                                # ⚠ 用**独立**的日志标记：`nick` 已被"学习"那条占用，
-                                #   共用会导致这条（用户真正关心的）永远打不出来。
                                 if not enhancer._logged.get("nick_display"):
                                     enhancer._logged["nick_display"] = True
                                     enhancer.logger.info(
                                         "[QQBOT-BRIDGE] 私聊昵称已恢复真名（%s）："
-                                        "QQ 单聊事件的 author.username 恒为空，"
+                                        "QQ 单聊事件的 author.username 为空时，"
                                         "改用通讯录里同一 openid 在群里学到过的昵称",
                                         learned,
                                     )
-                                # 借核心实现写回它自己的缓存（@ 渲染也走这个缓存）
                                 return _orig(is_group, target_id,
                                              {"username": learned}, user_id)
                 except Exception:
-                    pass                          # 补昵称失败绝不影响消息处理
+                    pass
                 return _orig(is_group, target_id, author, user_id)
 
             setattr(nickname, _NICK_MARK, True)
             try:
                 parser.nickname = nickname
-                nickname_holder = nickname
+                st["nick"] = nickname
+                st["parser"] = parser
             except Exception:
-                nickname_holder = None
+                st["nick"] = None
+                st["parser"] = None
+        else:
+            st["nick"] = None
+            st["parser"] = parser
 
-        self._patched[name] = {
-            "adapter": adapter, "im": im,
-            "publish": publish, "quote": is_self_quote,
-            "handle": handle, "nick": nickname_holder,
-            "parser": parser,
-            "has_publish": publish is not original_publish,
-            "has_quote": is_self_quote is not original_quote,
-            "has_handle": handle is not original_handle,
-            "has_nick": nickname_holder is not None,
-        }
+        # ---- ⑤ 被动回复窗口对齐（60 分钟 / 管理员 50 次；自检让位）----
+        if getattr(self.plugin, "reply_window_align", True):
+            try:
+                self._install_reply_window(st)
+            except Exception as exc:
+                self.logger.debug("[QQBOT-BRIDGE] 被动回复窗口补丁安装失败（忽略）: %s", exc)
+
+        self._patched[name] = st
         return True
 
     def restore(self, name: str) -> int:
-        state = self._patched.pop(name, None)
-        if not state:
+        st = self._patched.pop(name, None)
+        if not st:
             return 0
         count = 0
-        adapter = state.get("adapter")
-        im = state.get("im")
-        if state.get("has_publish") and adapter is not None:
+        adapter = st.get("adapter")
+        im = st.get("im")
+        pub = st.get("publish")
+        if adapter is not None and pub is not None and getattr(adapter, "publish", None) is pub:
             try:
                 del adapter.publish
                 count += 1
             except Exception:
                 pass
-        if state.get("has_quote") and im is not None:
+        quote = st.get("quote")
+        if im is not None and quote is not None and getattr(im, "_is_self_quote", None) is quote:
             try:
                 del im._is_self_quote
                 count += 1
             except Exception:
                 pass
-        if state.get("has_handle") and im is not None:
+        handle = st.get("handle")
+        if im is not None and handle is not None and getattr(im, "_handle_message", None) is handle:
             try:
-                del im._handle_message          # 恢复成类上的原方法
+                del im._handle_message
                 count += 1
             except Exception:
                 pass
-        if state.get("has_nick") and state.get("parser") is not None:
+        parser = st.get("parser")
+        nick = st.get("nick")
+        if parser is not None and nick is not None and getattr(parser, "nickname", None) is nick:
             try:
-                del state["parser"].nickname    # 恢复成类上的原方法
+                del parser.nickname
+                count += 1
+            except Exception:
+                pass
+        rw = st.get("reply_valid")
+        if im is not None and rw is not None and getattr(im, "_reply_is_valid", None) is rw:
+            try:
+                del im._reply_is_valid
                 count += 1
             except Exception:
                 pass
@@ -255,8 +307,22 @@ class V3Enhancer:
         return name in self._patched
 
     # ------------------------------------------------------------------ #
-    def _fill_group_name(self, event: Any) -> bool:
-        """命中缓存才改，零 await / 零 I/O。"""
+    # 群名 / 群昵称
+    # ------------------------------------------------------------------ #
+    def _state_default(self, st):
+        if isinstance(st, dict) and "adapter_name" in st:
+            return st
+        for state in self._patched.values():
+            return state
+        return {"adapter": getattr(self, "_adapter", None), "im": None,
+                "adapter_name": str(getattr(self, "_adapter_name", "") or ""),
+                "name": ""}
+
+    def _fill_group_name(self, st, event: Any = None) -> bool:
+        """命中缓存就改；miss 时排队补拉（非阻塞、自带限速/去重）。"""
+        if event is None:
+            event = st
+            st = self._state_default(st)
         msg = getattr(event, "message", None)
         group = getattr(msg, "group", None)
         if group is None:
@@ -264,9 +330,25 @@ class V3Enhancer:
         gid = str(getattr(group, "group_id", "") or "")
         if not gid:
             return False
-        adapter_name = str(getattr(getattr(event, "adapter", None), "name", "") or "")
+        adapter_name = str(getattr(getattr(event, "adapter", None), "name", "")
+                           or st.get("adapter_name") or "")
         name = self.plugin.group_names.lookup(adapter_name, gid)
         if not name:
+            # ★ 2026-12-31：miss 时立刻排队补拉（对齐 2.x _group_name_for）——
+            #   原来只靠 15s 巡检，新群第一条消息可能显示 openid 最多 15 秒。
+            try:
+                if getattr(self.plugin, "group_name_enabled", True):
+                    adapter = st.get("adapter")
+                    client = adapter.get_client() if adapter is not None else None
+                    if self.plugin.group_names.schedule_fetch(
+                            adapter, adapter_name, gid, client, self.logger):
+                        if not self._logged["group_fetch"]:
+                            self._logged["group_fetch"] = True
+                            self.logger.info(
+                                "[QQBOT-BRIDGE] 新群首条消息：已立刻排队补拉群名"
+                                "（之前要等 15s 巡检）")
+            except Exception:
+                pass
             return False
         if getattr(group, "group_name", None) != name:
             group.group_name = name
@@ -284,15 +366,135 @@ class V3Enhancer:
             )
         return True
 
-    def _typing_early(self, message: Any) -> None:
-        """消息**刚落地的瞬间**踢一脚「输入中」（单聊）。
+    def _fill_group_nickname(self, event: Any) -> bool:
+        """把原始消息里的 member_nickname 填进 sender.group_nickname（独立字段）。"""
+        pending = _PENDING_MSG.get()
+        if not isinstance(pending, dict):
+            return False
+        body = pending.get("message")
+        if not isinstance(body, dict) or not pending.get("is_group"):
+            return False
+        msg = getattr(event, "message", None)
+        sender = getattr(msg, "sender", None) if msg is not None else None
+        if sender is None:
+            return False
+        if getattr(sender, "group_nickname", None):
+            return False
+        author = _field(body, "author")
+        card = _field(author, "member_nickname")
+        if isinstance(card, str) and card.strip():
+            try:
+                sender.group_nickname = card.strip()
+                return True
+            except Exception:
+                return False
+        return False
 
-        比 `on_llm_request` 早：覆盖"核心合并缓冲 + 排队等 LLM"那段空窗，
-        用户一眼就能看到「正在输入…」。门禁（配置/防抖/帧数/入站 msg_id）
-        全部复用 `plugin._typing_kick` —— 这里只负责取 target。
-        """
-        plugin = getattr(self, "plugin", None)
-        adapter = getattr(self, "_adapter", None)
+    # ------------------------------------------------------------------ #
+    # 戳一戳
+    # ------------------------------------------------------------------ #
+    def _apply_nudge(self, st: dict, event: Any) -> str:
+        pending = _PENDING_MSG.get()
+        if not isinstance(pending, dict):
+            return RESULT_SKIP
+        info = pending.get("nudge")
+        if not isinstance(info, dict):
+            return RESULT_SKIP
+        plugin = self.plugin
+        try:
+            from core.chat.message_elements import Text as _Text
+        except Exception:
+            _Text = None
+        name_lookup = None
+        try:
+            store = getattr(plugin, "identities", None)
+            if store is not None:
+                name_lookup = store.lookup_any
+        except Exception:
+            name_lookup = None
+        result = apply_nudge_event(
+            event, info,
+            onebot_raw=bool(getattr(plugin, "nudge_onebot_raw", True)),
+            text_style=str(getattr(plugin, "nudge_text_style", "onebot") or "onebot"),
+            prefer_real_action=bool(getattr(plugin, "nudge_prefer_real_action", True)),
+            others_mode=str(getattr(plugin, "nudge_others_mode", "env") or "env"),
+            ignore_bots=bool(getattr(plugin, "nudge_bot_sender_ignore", True)),
+            name_lookup=name_lookup,
+            Text=_Text,
+            event_name=str(pending.get("event_name") or ""),
+            self_id=self._self_id_str(st, event),
+            body=pending.get("message") if isinstance(pending.get("message"), dict) else None,
+        )
+        if result == RESULT_NATIVE and not self._logged["nudge_native"]:
+            self._logged["nudge_native"] = True
+            self.logger.info(
+                "[QQBOT-BRIDGE] 检测到核心已原生处理戳一戳（事件已是 notice）——"
+                "桥接不重复转换、不重发，只做同事件增强（raw/真实 action/群昵称/过滤）")
+        return result
+
+    def _self_id_str(self, st: dict, event: Any) -> str:
+        msg = getattr(event, "message", None)
+        sid = str(getattr(msg, "self_id", "") or "")
+        if sid:
+            return sid
+        return str(getattr(st.get("adapter"), "app_id", "") or "")
+
+    def _self_ids(self, st: dict, message: Any, is_group: bool) -> set:
+        ids: set = set()
+        plugin = self.plugin
+        try:
+            author = _field(message, "author")
+            target = ""
+            if is_group:
+                target = str(_field(message, "group_openid", "") or "")
+            else:
+                target = str(_field(author, "user_openid") or _field(author, "id") or "")
+            if target:
+                ids |= {str(x) for x in plugin.self_ids_for(target, st["adapter_name"]) if x}
+        except Exception:
+            pass
+        try:
+            adapter = st.get("adapter")
+            robot = getattr(adapter, "client", None)
+            if robot is not None:
+                rid, _name = None, None
+                try:
+                    from qqbot_bridge import collect_self_identity as _csi
+                    rid, _name = _csi(robot)
+                except Exception:
+                    rid = None
+                if rid:
+                    ids.add(str(rid))
+        except Exception:
+            pass
+        return ids
+
+    def _collect_others_nudge(self, st: dict, message: Any, info: dict, is_group: bool) -> None:
+        plugin = self.plugin
+        try:
+            gid = str(info.get("group_id") or _field(message, "group_openid", "") or "")
+            sid = f"{st['adapter_name']}:gm:{gid}" if is_group else ""
+            if not sid:
+                return
+            store = getattr(plugin, "nudge_env", None)
+            if store is None:
+                return
+            if store.add(sid, info):
+                if not getattr(plugin, "_nudge_env_logged", False):
+                    plugin._nudge_env_logged = True
+                    self.logger.info(
+                        "[QQBOT-BRIDGE] 收到群友互戳（to 非自己）：已收集进「群动态」摘要"
+                        "（不唤醒；下次进 LLM 时以非持久提示注入）")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ #
+    def _typing_early(self, st, message: Any = None) -> None:
+        if message is None:
+            message = st
+            st = self._state_default(st)
+        plugin = self.plugin
+        adapter = st.get("adapter") if isinstance(st, dict) else getattr(self, "_adapter", None)
         if plugin is None or adapter is None:
             return
         author = _field(message, "author")
@@ -301,34 +503,15 @@ class V3Enhancer:
             return
         plugin._typing_kick(adapter, uid, source="ingest")
 
-    def _learn_nickname(self, message: Any, is_group: bool) -> None:
-        """从**原始 payload** 里学昵称，存进跨场景共享的 IdentityStore。
-
-        ## 为什么需要（用户反馈「私聊昵称又变回 hex 了」）
-
-        QQ 官方 API 的 **C2C（私聊）`author.username` 恒为空**，
-        而**群消息是带 username 的**。核心的 `nickname()` 只从
-        `author.username` 取，取不到就回退成 `user_id`（那串 hex）。
-
-        我们的 `IdentityStore` 就是为这件事写的（群里认识过的人，私聊也认得），
-        它的学习入口挂在 **2.x 的事件处理**里 ——
-        3.0 上我们**不接管事件**，所以一直学不到。
-
-        ⇒ 这里在 `_handle_message`（群/私聊的统一入口）里**旁听**一次。
-
-        ## 三个免费来源（都是事件里本来就有的字段，零额外请求）
-
-        1. `author.username` —— 群消息里一定有（3.0 的核心 parser 也用这个）；
-        2. `mentions[]` —— @ 消息里的用户列表，每个都带 `username`
-           （⚠ 文档写"不含 @ 机器人自身"，实测**会带**，要跳过 `is_you`）；
-        3. `msg_elements[].author` —— `message_type=103`（引用）时是完整 User 对象。
-
-        **不接管、不造事件、不改行为**：一个字段没有就跳过，绝不影响消息处理。
-        """
+    def _learn_nickname(self, st, message: Any = None, is_group: bool = True) -> None:
+        """从原始 payload 里学 **username**（绝不学 member_nickname）。"""
+        if message is None:
+            message = st
+            st = self._state_default(st)
         store = getattr(self.plugin, "identities", None)
         if store is None:
             return
-        adapter_name = self._adapter_name
+        adapter_name = st["adapter_name"]
         scope = ""
         if is_group:
             scope = str(_field(message, "group_openid", "") or "")
@@ -337,7 +520,7 @@ class V3Enhancer:
             if not uid or not isinstance(name, str) or not name.strip():
                 return False
             name = name.strip()
-            if name == str(uid):        # 占位（名字恰好等于 openid）不算学到
+            if name == str(uid):
                 return False
             return bool(store.remember(adapter_name, scope, str(uid), name))
 
@@ -348,22 +531,21 @@ class V3Enhancer:
                 uid = (_field(author, "member_openid") or _field(author, "user_openid")
                        or _field(author, "id"))
                 learned += 1 if _remember(uid, _field(author, "username")) else 0
-
-            # ② mentions（@ 列表）—— 群里最常见的动作，通讯录主要的增量来源
+            nudge = _field(message, "nudge")
+            if isinstance(nudge, dict):
+                src = nudge.get("from")
+                if isinstance(src, dict):
+                    uid = src.get("member_openid") or src.get("user_openid") or src.get("id")
+                    learned += 1 if _remember(uid, src.get("username")) else 0
             mentions = _field(message, "mentions", [])
             if isinstance(mentions, list):
                 for item in mentions:
                     if _field(item, "is_you") is True:
-                        # ``is_you`` is the only platform field that tells us which
-                        # mention is *this* bot — essential in groups that also
-                        # contain other official bots.
-                        self._learn_self(item, message, is_group)
+                        self._learn_self(st, item, message, is_group)
                         continue
                     uid = (_field(item, "member_openid") or _field(item, "user_openid")
                            or _field(item, "id"))
                     learned += 1 if _remember(uid, _field(item, "username")) else 0
-
-            # ③ 引用消息里的作者（message_type=103）
             elements = _field(message, "msg_elements", [])
             if isinstance(elements, list):
                 for elem in elements:
@@ -374,17 +556,17 @@ class V3Enhancer:
                            or _field(quoted, "user_openid") or _field(quoted, "id"))
                     learned += 1 if _remember(uid, _field(quoted, "username")) else 0
         except Exception:
-            pass                             # 学昵称失败绝不影响消息处理
+            pass
 
         if learned and not self._logged.get("nick"):
             self._logged["nick"] = True
             self.logger.info(
                 "[QQBOT-BRIDGE] 已补上跨场景昵称共享：群里的真昵称会带给私聊"
-                "（KiraAI 3.0 原实现只认 author.username，而私聊该字段恒为空 ⇒ 显示 hex）"
+                "（KiraAI 3.0 原实现只认 author.username，私聊为空时显示 hex）"
             )
 
-    def _learn_self(self, item: Any, message: Any, is_group: bool) -> None:
-        """Remember the bot's own openids/name from an ``is_you`` mention."""
+    def _learn_self(self, st: dict, item: Any, message: Any, is_group: bool) -> None:
+        """Remember the bot's own openids/name from an is_you mention."""
         try:
             ids = [
                 str(item.get(key))
@@ -395,9 +577,7 @@ class V3Enhancer:
             target = str(_field(message, "group_openid", "") or "") if is_group else ""
             if not target:
                 author = _field(message, "author") or {}
-                target = str(
-                    _field(author, "user_openid") or _field(author, "id") or ""
-                )
+                target = str(_field(author, "user_openid") or _field(author, "id") or "")
             if not target:
                 return
             self.plugin.remember_self_identity(
@@ -405,43 +585,32 @@ class V3Enhancer:
                 openid=ids[0] if ids else None,
                 name=name,
                 ids=ids,
-                adapter_name=self._adapter_name,
+                adapter_name=st["adapter_name"],
             )
-            self.plugin.remember_robot_name(self._adapter_name, name)
+            self.plugin.remember_robot_name(st["adapter_name"], name)
             store = getattr(self.plugin, "identities", None)
             if store is not None:
                 for uid in ids:
                     try:
-                        store.mark_self(self._adapter_name, uid)
+                        store.mark_self(st["adapter_name"], uid)
                     except Exception:
                         pass
                 if name and ids:
                     try:
-                        store.remember(self._adapter_name, "self", ids[0], name)
+                        store.remember(st["adapter_name"], "self", ids[0], name)
                     except Exception:
                         pass
         except Exception:
             pass
 
-    def _quoted_is_self(self, message: Any, is_group: bool, target_id: str) -> bool:
-        """Decide whether the quoted message was sent by **this** bot.
-
-        Evidence is platform facts only — the text is never matched, because
-        users quoting each other's repeated lines (复读) is common:
-
-        1. ``msg_elements[0].msg_idx`` — the authoritative ref index of the quoted
-           message. Only refs created by our own adapter can match, which makes it
-           safe when several official bots share one group. The table is in memory,
-           so after a process restart this step simply misses.
-        2. The quoted author (``msg_elements[0].author``). When the author is
-           present it is authoritative in both directions: a different bot or any
-           human is a hard "no", matching ids or names is a "yes". Self ids are
-           persisted, so this step still works after a restart.
-
-        With neither evidence we stay silent.
-        The previous implementation treated *any* bot author as "me", which is
-        wrong in groups that contain more than one official bot.
-        """
+    # ------------------------------------------------------------------ #
+    # 引用自判据（保持原逻辑，改成按 state）
+    # ------------------------------------------------------------------ #
+    def _quoted_is_self(self, st, message: Any = None, is_group: bool = True,
+                        target_id: str = "") -> bool:
+        if message is None:
+            message = st
+            st = self._state_default(st)
         try:
             mtype = int(_field(message, "message_type", 0) or 0)
         except (TypeError, ValueError):
@@ -452,36 +621,25 @@ class V3Enhancer:
         if not isinstance(elements, list) or not elements:
             return False
         first = elements[0]
-
-        # 1) Platform ref index (authoritative, and inherently self-scoped).
-        if self._ref_is_ours(is_group, target_id, _field(first, "msg_idx")):
+        if self._ref_is_ours(st, is_group, target_id, _field(first, "msg_idx")):
             return True
-
-        # 2) Quoted author.
-        verdict = self._author_verdict(_field(first, "author"), target_id)
+        verdict = self._author_verdict(st, _field(first, "author"), target_id)
         if verdict is not None:
             return verdict
-
-        # No provable owner: stay silent. Matching on the text alone would wake
-        # the bot whenever users quote each other's repeated lines (复读).
         return False
 
-    def _ref_is_ours(self, is_group: bool, target_id: str, ref_idx: Any) -> bool:
-        """True when *ref_idx* belongs to a message this adapter sent."""
+    def _ref_is_ours(self, st: dict, is_group: bool, target_id: str, ref_idx: Any) -> bool:
         ref = str(ref_idx or "").strip()
         if not ref:
             return False
-        adapter = getattr(self, "_adapter", None)
+        adapter = st.get("adapter")
         try:
             if adapter is not None and self.plugin.sent_ref_known(
-                adapter, target_id, is_group, ref
-            ):
+                    adapter, target_id, is_group, ref):
                 return True
         except Exception:
             pass
-        # Fallback: the core keeps the same mapping; scan it only when the
-        # plugin-side index missed (e.g. a message sent while we were disabled).
-        im = getattr(self, "_im", None)
+        im = st.get("im")
         refs = getattr(im, "_message_references", None)
         sent = getattr(im, "_sent_message_ids", None)
         if isinstance(refs, dict) and isinstance(sent, set):
@@ -490,8 +648,7 @@ class V3Enhancer:
                     return (group, target, raw_id) in sent
         return False
 
-    def _author_verdict(self, author: Any, target_id: str) -> bool | None:
-        """True/False when the quoted author is conclusive, None when unknown."""
+    def _author_verdict(self, st: dict, author: Any, target_id: str) -> bool | None:
         if not isinstance(author, dict):
             return None
         oid = str(
@@ -502,18 +659,12 @@ class V3Enhancer:
         )
         name = str(author.get("username") or "").strip()
         is_bot = author.get("bot")
-        self_ids = self.plugin.self_ids_for(
-            target_id, getattr(self, "_adapter_name", "") or ""
-        )
-        self_names = self.plugin.self_names_for(
-            target_id, getattr(self, "_adapter_name", "") or ""
-        )
+        self_ids = self.plugin.self_ids_for(target_id, st["adapter_name"])
+        self_names = self.plugin.self_names_for(target_id, st["adapter_name"])
 
         if oid and self_ids:
             return oid in self_ids
         if is_bot is True:
-            # Another official bot is just as much a "bot": only claim it when the
-            # nickname matches ours, otherwise stay silent.
             if name and self_names:
                 return name in self_names
             return False
@@ -523,4 +674,51 @@ class V3Enhancer:
             return True
         return None
 
+    # ------------------------------------------------------------------ #
+    # 被动回复窗口：官方 60 分钟 / 5 次（管理员 50 次）
+    # ------------------------------------------------------------------ #
+    def _install_reply_window(self, st: dict) -> None:
+        im = st.get("im")
+        orig = getattr(im, "_reply_is_valid", None)
+        if not callable(orig) or getattr(orig, _REPLY_MARK, False):
+            return
+        try:
+            src = inspect.getsource(orig)
+        except Exception:
+            src = ""
+        # 自检让位：核心已改（不再出现旧的 300 秒常量）→ 不碰
+        if src and "300" not in src:
+            return
+        plugin = self.plugin
+        adapter_name = st["adapter_name"]
 
+        def _reply_is_valid(is_group, target_id, message_id, _orig=orig):
+            try:
+                if not is_group:
+                    return _orig(is_group, target_id, message_id)
+                key = (is_group, target_id, message_id)
+                received_at = getattr(im, "_reply_received_at", {}).get(key)
+                seqs = getattr(im, "_reply_msg_seqs", {})
+                role = ""
+                try:
+                    role = plugin.group_role_for(adapter_name, str(target_id))
+                except Exception:
+                    role = ""
+                max_replies = 50 if role in ("admin", "owner") else 5
+                max_age = 3600.0
+                return ((received_at is None or time.monotonic() - received_at < max_age)
+                        and seqs.get(key, 0) < max_replies)
+            except Exception:
+                return _orig(is_group, target_id, message_id)
+
+        setattr(_reply_is_valid, _REPLY_MARK, True)
+        try:
+            im._reply_is_valid = _reply_is_valid
+            st["reply_valid"] = _reply_is_valid
+            if not self._logged["reply_window"]:
+                self._logged["reply_window"] = True
+                self.logger.info(
+                    "[QQBOT-BRIDGE] 已对齐官方被动回复窗口：群 60 分钟 / 5 次"
+                    "（机器人是管理员/群主时 50 次；核心仍是 300 秒/5 次）")
+        except Exception:
+            st["reply_valid"] = None

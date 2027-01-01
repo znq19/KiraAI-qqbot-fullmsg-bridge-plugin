@@ -1,0 +1,305 @@
+"""v1.7.0 真核心集成测试：生命周期事件 / 提示词注入 / 群昵称 / 多适配器 / 分片兜底 / 被动窗口。"""
+
+import asyncio
+import os
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+
+_sys_path = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _sys_path)
+from _env import bridge_root as _BR, core_root as _CORE_ROOT, botpy_parent as _BOTPY_DIR  # noqa: E402
+
+ROOT = _BR()
+_CORE = str(_CORE_ROOT("3"))
+for p in (ROOT, _CORE, _BOTPY_DIR()):
+    if p and p not in sys.path:
+        sys.path.insert(0, p)
+
+import smoke_v3 as S  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def _isolate(plugin):
+    """测试隔离：不读写磁盘上共享的群名/通讯录缓存。"""
+    try:
+        plugin.group_names.path = None
+        plugin.group_names._names.clear()
+        plugin.group_names._failed.clear()
+        plugin.identities.path = None
+    except Exception:
+        pass
+
+
+def check(name, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok   {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {name}  {extra}")
+
+
+class FakeBatchEvent:
+    def __init__(self, adapter, sid="qqo:gm:G1", session_type="gm", peer_id="G1"):
+        self.adapter = adapter
+        self.session = SimpleNamespace(
+            sid=sid, session_type=session_type, peer_id=peer_id,
+            adapter_name=adapter.name if adapter else "qqo")
+        self.messages = []
+
+
+class FakeReq:
+    def __init__(self):
+        self.tool_set = S.FakeToolSet()
+        self.system_prompt = []
+        self.user_prompt = []
+
+
+async def test_lifecycle_runtime():
+    print("\n[1] 生命周期事件：解析器注入 / handler / 通知")
+    import main as bridge_main  # noqa: F401
+    from botpy.connection import ConnectionState
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    _isolate(plugin)
+    await plugin._tick(report=False)
+    client = adapter.get_client()
+
+    attrs = ["on_group_member_role_change", "on_group_bot_permission_change",
+             "on_group_bot_recv_scope_change", "on_group_bot_proactive_msg_change",
+             "on_group_add_robot", "on_group_del_robot", "on_friend_add", "on_friend_del",
+             "on_c2c_msg_receive", "on_c2c_msg_reject", "on_subscribe_message_status"]
+    missing = [a for a in attrs if not callable(getattr(client, a, None))]
+    check("11 个生命周期 handler 都挂上了", not missing, str(missing))
+    pmissing = [e for e in ("group_member_role_change", "group_bot_permission_change",
+                            "group_bot_recv_scope_change", "group_bot_proactive_msg_change",
+                            "subscribe_message_status")
+                if not hasattr(ConnectionState, "parse_" + e)]
+    check("botpy 缺的 5 个解析器已类级补上", not pmissing, str(pmissing))
+    check("botpy 原有的解析器不被覆盖（parse_friend_add 仍在类上）",
+          hasattr(ConnectionState, "parse_friend_add"))
+
+    q = adapter.ctx.event_queue
+    await client.on_group_bot_recv_scope_change({
+        "group_openid": "G1", "op_member_openid": "U1",
+        "recv_msg_setting": "only_mention", "previous_recv_msg_setting": "all"})
+    evs = []
+    while not q.empty():
+        evs.append(q.get_nowait())
+    check("范围变更 → 通知事件（唤醒）",
+          len(evs) == 1 and evs[0].message.is_notice and evs[0].message.is_mentioned
+          and "全量桥接能力会失效" in evs[0].message.chain[0].text,
+          evs[0].message.chain[0].text if evs else "none")
+
+    from botpy.manage import C2CManageEvent
+    obj = C2CManageEvent(api=None, event_id="E1", data={"openid": "U2", "timestamp": 1})
+    await client.on_friend_add(obj)
+    evs2 = []
+    while not q.empty():
+        evs2.append(q.get_nowait())
+    check("botpy 对象（C2CManageEvent）→ 好友添加通知",
+          len(evs2) == 1 and "添加了机器人好友" in evs2[0].message.chain[0].text,
+          evs2[0].message.chain[0].text if evs2 else "none")
+
+    await client.on_c2c_msg_reject({"openid": "U1"})
+    evs3 = []
+    while not q.empty():
+        evs3.append(q.get_nowait())
+    check("C2C_MSG_REJECT：通知但不唤醒 + 缓存 allow_proactive=False",
+          len(evs3) == 1 and evs3[0].message.is_mentioned is False
+          and plugin._user_proactive.get("U1") is False,
+          str(plugin._user_proactive))
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
+async def test_prompt_injection():
+    print("\n[2] 提示词注入（禁言/群动态）：非持久、user_prompt、每回合一次")
+    from core.prompt_manager import Prompt
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    _isolate(plugin)
+    await plugin._tick(report=False)
+    info = adapter.info
+
+    ev = FakeBatchEvent(info, sid="qqo:gm:G1")
+    req = FakeReq()
+    tagset = S.FakeTagSet()
+    await plugin.on_llm_request(ev, req, tagset)
+
+    names = [t.name for t in tagset.tags]
+    check("默认注册 markdown/keyboard/card（suggest 默认关）",
+          {"markdown", "keyboard", "card"} <= set(names) and "suggest" not in names,
+          str(names))
+    tools = [t.name for t in req.tool_set.tools]
+    check("默认注入新工具（用户资料/群公告/分享链接）",
+          {"get_qq_user_info", "get_qq_group_announces",
+           "create_qq_invite_link"} <= set(tools), str(tools))
+    check("没有禁言/群动态时不多注入 prompt",
+          all(getattr(p, "name", "") not in ("qqbot_mute_notice", "qqbot_social_env")
+              for p in req.user_prompt), str(req.user_prompt))
+
+    plugin.nudge_env.add("qqo:gm:G1", {
+        "to_self": False, "actor_id": "A", "actor_name": "阿明",
+        "target_id": "T", "target_name": "小刚", "action": "戳一戳",
+        "suffix": "", "bot_sender": False})
+    plugin.mute.note_failure("qqo", "G1")
+    req2 = FakeReq()
+    await plugin.on_llm_request(ev, req2, S.FakeTagSet())
+    by_name = {getattr(p, "name", ""): p for p in req2.user_prompt if isinstance(p, Prompt)}
+    check("群动态作为非持久 Prompt 注入 user_prompt（不碰 system_prompt）",
+          "qqbot_social_env" in by_name and by_name["qqbot_social_env"].persist is False
+          and not req2.system_prompt, str(list(by_name)))
+    check("禁言提示作为非持久 Prompt 注入",
+          "qqbot_mute_notice" in by_name and by_name["qqbot_mute_notice"].persist is False
+          and "被禁言" in by_name["qqbot_mute_notice"].content
+          and by_name["qqbot_mute_notice"].render_template is False)
+    await plugin.on_llm_request(ev, req2, S.FakeTagSet())
+    check("同一请求重复调用不重复插入",
+          sum(1 for p in req2.user_prompt
+              if getattr(p, "name", "") == "qqbot_mute_notice") == 1)
+
+    plugin.mute._state[("qqo", "G1")]["until"] = time.monotonic() - 1
+    req3 = FakeReq()
+    await plugin.on_llm_request(ev, req3, S.FakeTagSet())
+    check("禁言到期后不再注入（不陈旧）",
+          all(getattr(p, "name", "") != "qqbot_mute_notice" for p in req3.user_prompt))
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
+async def test_group_nickname_and_usernames():
+    print("\n[3] 正常消息的名字：username / group_nickname / group_name")
+    from core.adapter.capabilities import IMCapability
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    _isolate(plugin)
+    plugin.group_names.remember("qqo", "G1", "测试群")
+    await plugin._tick(report=False)
+    im = adapter.get_capability(IMCapability)
+    await im._handle_group_message({
+        "id": "M1", "group_openid": "G1", "message_type": 0,
+        "content": "你好", "timestamp": S._now_iso(),
+        "author": {"id": "U1", "member_openid": "U1", "username": "小华",
+                   "member_nickname": "华哥"},
+        "mentions": [],
+    }, force_mention=False)
+    ev = adapter.ctx.event_queue.get_nowait()
+    check("sender.nickname = username（不是群名片）", ev.message.sender.nickname == "小华")
+    check("sender.group_nickname = member_nickname",
+          ev.message.sender.group_nickname == "华哥")
+    check("group_name = 中文群名", ev.message.group.group_name == "测试群")
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
+async def test_multi_adapter_routing():
+    print("\n[4] 多适配器：publish_synthetic_event 投对适配器")
+    a1 = S.make_adapter()
+    a2 = S.make_adapter()
+    a2.info.name = "qqo2"
+    plugin = S.make_plugin(a1)
+    plugin.ctx.adapter_mgr._a["qqo2"] = a2
+    ok = plugin.publish_synthetic_event(
+        target_id="G1", sender_id="U1", is_group=True, text="hi", adapter=a2)
+    check("只投到指定适配器（a2）",
+          ok and a2.ctx.event_queue.qsize() == 1 and a1.ctx.event_queue.qsize() == 0,
+          f"a1={a1.ctx.event_queue.qsize()} a2={a2.ctx.event_queue.qsize()}")
+    ev = a2.ctx.event_queue.get_nowait()
+    check("事件的 adapter 是 a2", ev.adapter.name == "qqo2", ev.adapter.name)
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
+async def test_reply_window_real_core():
+    print("\n[5] 真核心：被动回复窗口补丁 & 可逆")
+    import main as bridge_main  # noqa: F401
+    from core.adapter.capabilities import IMCapability
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    await plugin._tick(report=False)
+    im = adapter.get_capability(IMCapability)
+    fn = im._reply_is_valid
+    check("核心 im 已打上被动窗口补丁", getattr(fn, "_kira_bridge_reply_window", False) is True)
+    im._reply_received_at[(True, "G1", "OLD")] = time.monotonic() - 600
+    check("10 分钟前的群消息仍可被动回复", fn(True, "G1", "OLD") is True)
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+    check("终止后补丁已还原（_reply_is_valid 回到原方法）",
+          getattr(im, "_reply_is_valid", None) is not None
+          and not getattr(im._reply_is_valid, "_kira_bridge_reply_window", False))
+
+
+async def test_chunked_wrapper():
+    print("\n[6] 媒体上传包装：>4.5MB 走分片（Image/File 也覆盖）")
+    import media_types as MT
+
+    class FakeHolder:
+        async def _upload_file(self, target_id, media_element, is_group):
+            return {"orig": True}
+
+    holder = FakeHolder()
+    ok = MT.install(holder, FakeClientStub(), logger=None)
+    check("媒体包装安装成功", ok is True)
+
+    calls = []
+
+    async def fake_chunk(api, target_id, is_group, data, name, file_type, logger=None):
+        calls.append((len(data), name, file_type))
+        return {"file_info": "CHUNKED"}
+
+    orig_chunk = MT._chunked_upload
+    MT._chunked_upload = fake_chunk
+    fd, big = tempfile.mkstemp(prefix="qqbot_big_")
+    os.write(fd, b"0" * (MT._CHUNK_THRESHOLD + 10))
+    os.close(fd)
+    fd2, small = tempfile.mkstemp(prefix="qqbot_small_")
+    os.write(fd2, b"0" * 100)
+    os.close(fd2)
+    try:
+        class File:
+            def __init__(self, path):
+                self.file = path
+                self.file_type = "path"
+
+            async def to_path(self):
+                return self.file
+
+        res = await holder._upload_file("G1", File(big), True)
+        check("大本地 File → 走分片上传", res == {"file_info": "CHUNKED"}
+              and calls and calls[0][2] == 4, str(calls))
+        res2 = await holder._upload_file("G1", File(small), True)
+        check("小文件 → 交回核心原实现", res2 == {"orig": True})
+    finally:
+        MT._chunked_upload = orig_chunk
+        os.unlink(big)
+        os.unlink(small)
+
+
+class FakeClientStub:
+    class api:
+        _http = SimpleNamespace(request=None)
+
+
+async def main():
+    await test_lifecycle_runtime()
+    await test_prompt_injection()
+    await test_group_nickname_and_usernames()
+    await test_multi_adapter_routing()
+    await test_reply_window_real_core()
+    await test_chunked_wrapper()
+    print()
+    print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
+    return 0 if not FAIL else 1
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

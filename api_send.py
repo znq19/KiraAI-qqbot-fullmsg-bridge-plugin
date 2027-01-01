@@ -50,6 +50,13 @@ PENDING_KB_SPEC: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextV
 PENDING_KB: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
     "qqbot_bridge_pending_kb", default=None)
 
+#: 图文卡片（msg_type=8 / type=tuwen）
+PENDING_CARD: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "qqbot_bridge_pending_card", default=None)
+#: 单聊自动建议（suggest_prompt）
+PENDING_SUGGEST: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "qqbot_bridge_pending_suggest", default=None)
+
 #: markdown 被拒时的错误码（= 可以安全退回纯文本的信号）。
 #: 只有这些码才回退 —— 其它异常必须原样抛出，否则会吞掉真问题。
 MD_REJECT_CODES = ("304036", "40034127", "40034011", "40034008", "40034009",
@@ -214,16 +221,67 @@ class ApiSendPatcher:
             kwargs = dict(kwargs)
             kwargs["message_reference"] = {"message_id": ref}
 
-        # ② 显式 markdown / keyboard（由 rich_content 从消息链提取后放进 contextvar）
+        # ② 显式 markdown / keyboard / 卡片 / 自动建议（由 rich_content 提取）
         md_text = PENDING_MD.get()
         keyboard = PENDING_KB.get()
+        card = PENDING_CARD.get()
+        suggest = PENDING_SUGGEST.get()
 
         # ③ 兼容原有行为：正文含 @ 标记 → 自动走 markdown
         auto_md = None
         content = kwargs.get("content")
         if (md_text is None and isinstance(content, str)
-                and ("<@" in content or "qqbot-at-user" in content)):
+                and ("<@" in content or "qqbot-at-user" in content
+                     or "qqbot-at-everyone" in content)):
             auto_md = content
+
+        # ③.1 图文卡片（msg_type=8）：独立消息类型，不混 markdown / 键盘
+        if isinstance(card, dict) and card.get("content"):
+            kwargs = dict(kwargs)
+            kwargs.pop("markdown", None)
+            kwargs.pop("keyboard", None)
+            kwargs["msg_type"] = 8
+            kwargs["card"] = card
+            kwargs["content"] = None
+            if not flags.get("card_logged"):
+                flags["card_logged"] = True
+                self.logger.info("[QQBOT-BRIDGE] 首次发送图文卡片（<card> 标签生效，msg_type=8）")
+            try:
+                result = await orig(*args, **kwargs)
+            except Exception as exc:
+                # 卡片被拒（如链接/pic 不合法）→ 退回纯文本 + 链接，绝不丢消息
+                try:
+                    cc = card.get("content") or {}
+                    fallback_text = "\n".join(
+                        str(x) for x in (cc.get("title"), cc.get("description"),
+                                         cc.get("url")) if x)
+                    fb = dict(kwargs)
+                    fb.pop("card", None)
+                    fb["msg_type"] = 0
+                    fb["content"] = fallback_text or "[card]"
+                    self.logger.warning(
+                        "[QQBOT-BRIDGE] 图文卡片发送失败（%s），已退回纯文本+链接",
+                        str(exc)[:120])
+                    result = await orig(*args, **fb)
+                except Exception:
+                    raise exc
+            return result
+
+        # ③.2 单聊自动建议（suggest_prompt）：只挂 C2C 文本/Markdown
+        if suggest and not is_group and not kwargs.get("media"):
+            try:
+                clean = [str(x).strip() for x in suggest if str(x).strip()][:3]
+                clean = [x for x in clean if len(x) <= 20]
+                if clean:
+                    kwargs = dict(kwargs)
+                    kwargs["suggest_prompt"] = [{"text": x} for x in clean]
+                    if not flags.get("suggest_logged"):
+                        flags["suggest_logged"] = True
+                        self.logger.info(
+                            "[QQBOT-BRIDGE] 首次携带自动建议 suggest_prompt（%d 条，仅单聊）",
+                            len(clean))
+            except Exception:
+                pass
 
         target_md = md_text or auto_md
         _at_mode = getattr(self.plugin, "at_mode", "native")
@@ -428,14 +486,26 @@ class ApiSendPatcher:
             except Exception as exc:
                 self.logger.debug("[QQBOT-BRIDGE] 流式消息接管失败（回退普通发送）: %s", exc)
 
-        # ④ 发送（markdown 失败 → 退纯文本）
+        # ④ 发送（markdown 失败 → 退纯文本；suggest_prompt 被拒 → 去掉建议重试）
         if not target_md:
-            result = await orig(*args, **kwargs)
+            try:
+                result = await orig(*args, **kwargs)
+            except Exception as exc:
+                if kwargs.get("suggest_prompt") and "suggest" in str(exc).lower():
+                    fb = dict(kwargs)
+                    fb.pop("suggest_prompt", None)
+                    self.logger.warning(
+                        "[QQBOT-BRIDGE] suggest_prompt 被平台拒绝（%s），已去掉建议重试",
+                        str(exc)[:120])
+                    result = await orig(*args, **fb)
+                else:
+                    raise
         else:
             try:
                 result = await orig(*args, **kwargs)
             except Exception as exc:
-                if not looks_like_md_reject(exc):
+                _at_all = isinstance(target_md, str) and "qqbot-at-everyone" in target_md
+                if not looks_like_md_reject(exc) and not _at_all:
                     raise
                 fallback = dict(kwargs)
                 fallback["msg_type"] = 0

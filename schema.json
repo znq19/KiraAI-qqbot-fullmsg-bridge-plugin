@@ -271,6 +271,128 @@
         "type": "switch",
         "default": true,
         "hint": "主动回复（例如「连续没等到消息就主动找话」）没有被动 msg_id，插件会改发一帧主动状态帧（同样显示「正在输入…」，占主动消息额度）。平台若不接受，日志里会有一条提示，可以关掉本项。"
+      },
+      "nudge_enabled": {
+        "name": "nudge_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "戳一戳增强总开关。打开后，有人戳机器人会变成一条标准的戳一戳通知（对齐 OneBot 体验，可唤醒、可被聊天插件的戳一戳逻辑识别）；关掉则完全退回旧行为。"
+      },
+      "nudge_text_style": {
+        "name": "nudge_text_style",
+        "type": "string",
+        "options": [
+          "onebot",
+          "platform"
+        ],
+        "default": "onebot",
+        "hint": "戳一戳正文样式：onebot＝[Poke 用户openid(用户昵称)动作你]（文案取平台真实字段，不改写）；platform＝直接用平台给的整句（如「小华戳了戳你」）。"
+      },
+      "nudge_onebot_raw": {
+        "name": "nudge_onebot_raw",
+        "type": "switch",
+        "default": true,
+        "hint": "在戳一戳事件的 raw_message 里补 OneBot 风格的 notify/poke 字段，让 S/Z、anti-harass、midflight 等插件的戳一戳识别/骚扰屏蔽生效。"
+      },
+      "nudge_bot_sender_ignore": {
+        "name": "nudge_bot_sender_ignore",
+        "type": "switch",
+        "default": true,
+        "hint": "忽略机器人发起的戳（防机器人互相触发）。"
+      },
+      "nudge_prefer_real_action": {
+        "name": "nudge_prefer_real_action",
+        "type": "switch",
+        "default": true,
+        "hint": "当核心已原生处理戳一戳、但正文用的是固定「戳了戳」时，用事件里的真实动作文案（如「戳一戳」）替换。"
+      },
+      "nudge_others_mode": {
+        "name": "nudge_others_mode",
+        "type": "string",
+        "options": [
+          "env",
+          "context",
+          "notice",
+          "ignore"
+        ],
+        "default": "env",
+        "hint": "群友互戳（戳的不是机器人）怎么处理：env＝收集进「群动态」摘要（不唤醒，QQ增强2 同款）；context＝当普通非唤醒消息；notice＝非唤醒通知；ignore＝忽略。"
+      },
+      "nudge_env_fresh_seconds": {
+        "name": "nudge_env_fresh_seconds",
+        "type": "integer",
+        "default": 300,
+        "hint": "群友互戳「群动态」的新鲜期（秒）：超过后不再出现在摘要里。"
+      },
+      "nudge_env_max_chars": {
+        "name": "nudge_env_max_chars",
+        "type": "integer",
+        "default": 800,
+        "hint": "「群动态」摘要的最大字符数（超限从最旧整条删除）。"
+      },
+      "nudge_env_max_events": {
+        "name": "nudge_env_max_events",
+        "type": "integer",
+        "default": 20,
+        "hint": "每个会话最多保留多少条群友互戳事件。"
+      },
+      "lifecycle_notice_enabled": {
+        "name": "lifecycle_notice_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "接收并通知生命周期事件：成员角色变更、机器人管理员权限变更、接收范围变更、主动消息开关变更、机器人进退群、好友增删、用户主动消息开关、订阅消息授权。"
+      },
+      "at_all_markup": {
+        "name": "at_all_markup",
+        "type": "string",
+        "options": [
+          "auto",
+          "off"
+        ],
+        "default": "auto",
+        "hint": "@全体成员：auto＝用官方 qqbot-at-everyone 标签（需机器人是管理员、每群每天 1 次，失败自动回退纯文本）；off＝只用纯文本 @全体成员。"
+      },
+      "card_enabled": {
+        "name": "card_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "注册 card 标签 标签：让模型发图文卡片（msg_type=8，图片+标题+描述+链接）。"
+      },
+      "suggest_enabled": {
+        "name": "suggest_enabled",
+        "type": "switch",
+        "default": false,
+        "hint": "注册 suggest 标签 标签：单聊消息可带最多 3 条「建议回复」（每条≤20 字，用户点一下即发送）。默认关。"
+      },
+      "share_link_enabled": {
+        "name": "share_link_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "启用 create_qq_invite_link 工具：生成邀请用户添加机器人为好友的分享链接（可带 callback_data）。"
+      },
+      "wakeup_enabled": {
+        "name": "wakeup_enabled",
+        "type": "switch",
+        "default": false,
+        "hint": "主动私聊时使用官方「互动召回」消息（is_wakeup：用户主动对话后 30 天内 4 个周期各 1 条）。默认关。"
+      },
+      "mute_aware_enabled": {
+        "name": "mute_aware_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "禁言感知：发送遇到「机器人被禁言」错误时记录状态，并在下一次请求里用非持久提示告诉模型（不会陈旧、不额外发消息）。"
+      },
+      "mute_unknown_ttl_seconds": {
+        "name": "mute_unknown_ttl_seconds",
+        "type": "integer",
+        "default": 60,
+        "hint": "不知道禁言到期时间时的保守有效期（秒，5-300）。到期自动不再提示。"
+      },
+      "reply_window_align": {
+        "name": "reply_window_align",
+        "type": "switch",
+        "default": true,
+        "hint": "对齐官方被动回复窗口：群消息 60 分钟 / 5 次（机器人是管理员或群主时 50 次）。核心仍是 300 秒/5 次；核心以后自己改对就自动让位。"
       }
     }
   },
@@ -322,6 +444,48 @@
         "type": "switch",
         "default": true,
         "hint": "别人发给机器人的图片、语音、视频、文件，自动下载下来交给模型看。这是官方支持的，不需要任何权限。关掉就只保留链接，模型读不到内容。"
+      },
+      "user_info_enabled": {
+        "name": "user_info_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "启用 get_qq_user_info 工具：查用户昵称/头像/是否接收主动消息（无需管理员）。"
+      },
+      "group_announce_enabled": {
+        "name": "group_announce_enabled",
+        "type": "switch",
+        "default": true,
+        "hint": "启用 get_qq_group_announces 工具：查群公告和入群须知（无需管理员）。"
+      },
+      "user_info_lookup": {
+        "name": "user_info_lookup",
+        "type": "switch",
+        "default": true,
+        "hint": "用官方用户资料接口（10 QPS）自动补全未知昵称（按钮点击者、成员事件里的人等）。"
+      },
+      "user_avatar_describe": {
+        "name": "user_avatar_describe",
+        "type": "switch",
+        "default": true,
+        "hint": "查用户资料时用视觉模型识别头像内容（需要配置默认视觉模型；失败只回头像链接）。"
+      },
+      "avatar_desc_cache_seconds": {
+        "name": "avatar_desc_cache_seconds",
+        "type": "integer",
+        "default": 60,
+        "hint": "头像识别结果的缓存时间（秒）；0＝不缓存。"
+      },
+      "avatar_desc_timeout": {
+        "name": "avatar_desc_timeout",
+        "type": "integer",
+        "default": 20,
+        "hint": "头像识别超时（秒）。"
+      },
+      "avatar_desc_prompt": {
+        "name": "avatar_desc_prompt",
+        "type": "string",
+        "default": "",
+        "hint": "头像识别的自定义提示词；留空＝跟随框架的图片识别提示词。"
       }
     }
   },

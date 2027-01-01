@@ -32,6 +32,13 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 P = HERE.parent / "schema.json"
+try:
+    from _env import core_root as _CORE_ROOT
+    _CORE = str(_CORE_ROOT("3"))
+    if _CORE and _CORE not in sys.path:
+        sys.path.insert(0, _CORE)
+except Exception:
+    pass
 
 PASS = FAIL = 0
 

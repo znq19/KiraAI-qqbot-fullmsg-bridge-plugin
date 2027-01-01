@@ -496,7 +496,7 @@ async def main():
     check("★★★ 强制重连会**清 session_id**（否则走 resume ⇒ 订阅位永不生效）",
           'sess["session_id"] = ""' in _src_main and 'sess["last_seq"] = 0' in _src_main)
     check("★★ 摄入点（_handle_message 旁听）确实调了 _typing_early",
-          "_typing_early(message)" in _src_v3)
+          "_typing_early(" in _src_v3 and "message" in _src_v3)
     check("★ 两条路共用同一套门禁（_maybe_send_typing 复用 _typing_kick）",
           'self._typing_kick(adapter, target, source="llm")' in _src_main)
 

@@ -121,6 +121,10 @@ class GroupInfoCache:
     def has_failed(self, adapter: str, group_id: str) -> bool:
         return self._key(adapter, group_id) in self._failed
 
+    def clear_failed(self, adapter: str, group_id: str) -> None:
+        """清掉"该群拉取失败过"的记忆（接口恢复/测试用）。"""
+        self._failed.discard(self._key(adapter, group_id))
+
     def schedule_fetch(self, adapter: Any, adapter_name: str, group_id: str,
                        client: Any, logger: Any, force: bool = False) -> bool:
         """丢一个后台任务去拉群名。返回是否真的排队了（用于日志只打一次）。

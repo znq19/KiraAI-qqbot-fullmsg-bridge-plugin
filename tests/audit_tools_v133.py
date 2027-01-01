@@ -106,12 +106,14 @@ def main():
         "recall_enabled": True, "group_info_enabled": True,
         "member_query_enabled": True, "receive_files": True,
         "bot_state_enabled": True,
+        "user_info_enabled": True, "group_announce_enabled": True,
+        "share_link_enabled": True,
         "admin_tools_enabled": True, "mute_enabled": True,
         "mute_state_enabled": True, "join_approval_enabled": True,
         "kick_enabled": True, "roster_enabled": True, "blacklist_enabled": True,
     }
     allnames = [t.name for t in A.build_tools(allcfg)]
-    check("★ 全开时所有 11 个工具都注册", len(allnames) == 11, str(allnames))
+    check("★ 全开时所有 14 个工具都注册", len(allnames) == 14, str(allnames))
     check("★ 管理工具全部就位", ADMIN_TOOLS <= set(allnames), str(ADMIN_TOOLS - set(allnames)))
 
     # ---------------- 5. 总闸语义：单开细项但总闸关 => 不注册 ----------------
