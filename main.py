@@ -2562,6 +2562,7 @@ class QQOfficialGroupBridge(BasePlugin):
         # （否则可能把已经发出去的再发一遍 ⇒ 重复消息）。
         _retryable = (
             "needs a valid received message" in _err
+            or "needs a received message" in _err
             or "proactive messages are disabled" in _err
             or "40034105" in _err or "40034100" in _err
         )

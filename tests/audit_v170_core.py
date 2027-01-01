@@ -462,6 +462,23 @@ async def test_nudge_reply_without_anchor():
           calls2 == [None, "RID2"] and res2.ok and adapter._group_reply_ids.get("G2") == "RID2",
           str(calls2))
 
+    # ③.0 旧核心提示 "needs a received message..."（2.x 措辞）也回退被动
+    adapter._group_reply_ids = {"G2A": "RID2A"}
+    calls2a = []
+
+    async def orig_old_core(target, chain, is_group, *a, **k):
+        rid = adapter._group_reply_ids.get(target)
+        calls2a.append(rid)
+        if rid is None:
+            return SimpleNamespace(
+                ok=False, err="QQ official bot needs a received message before replying to this conversation")
+        return SimpleNamespace(ok=True, err="")
+
+    plugin._note_poke_turn("qqo", "G2A")
+    res2a = await plugin._send_no_anchor(adapter, "G2A", True, orig_old_core, [])
+    check("旧核心 needs a received message → 也回退被动",
+          calls2a == [None, "RID2A"] and res2a.ok, str(calls2a))
+
     # ③.1 不确定失败（超时/ServerError 无码）→ 不退回被动（防重复发送）
     adapter._group_reply_ids = {"G2B": "RID2B"}
     calls2b = []
