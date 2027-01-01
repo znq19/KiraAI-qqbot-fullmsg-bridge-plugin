@@ -2514,6 +2514,13 @@ class QQOfficialGroupBridge(BasePlugin):
                 or not getattr(self, "nudge_reply_without_anchor", True)
                 or not self._poke_turn_active(adapter, target_id)):
             return await _call()
+        # 本条是显式引用回复（chain 里有 Reply）：保留被动锚点 —— QQ 的引用要它，
+        # 而且"主动消息 + message_reference"平台是否支持没保证（别冒丢消息的险）。
+        try:
+            if any(isinstance(el, Reply) for el in (chain or [])):
+                return await _call()
+        except Exception:
+            pass
         holders = []
         try:
             cap = self._capability_of(adapter)

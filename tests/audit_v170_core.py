@@ -501,6 +501,20 @@ async def test_nudge_reply_without_anchor():
     await plugin._send_no_anchor(adapter, "G1", True, orig_off, [])
     check("开关关：戳一戳轮次也走被动回复", calls4 == ["RID1"], str(calls4))
 
+    # ③.2 带显式引用（<reply>）的消息：保留被动锚点（不摘 id）
+    from core.chat.message_elements import Reply as _Reply
+    plugin._note_poke_turn("qqo", "G2C")
+    adapter._group_reply_ids = {"G2C": "RID2C"}
+    calls2c = []
+
+    async def orig_quote(target, chain, is_group, *a, **k):
+        calls2c.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "G2C", True, orig_quote, [_Reply("qqo-x")])
+    check("戳一戳轮次里的显式引用回复：仍带 msg_id（不破坏引用）",
+          calls2c == ["RID2C"], str(calls2c))
+
     # ⑦ 每轮按触发消息标记（on_llm_request 调 _mark_turn_poke）
     plugin._clear_poke_turn("qqo", "G1")
     ev_poke = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
