@@ -1794,6 +1794,20 @@ class QQOfficialGroupBridge(BasePlugin):
             _names_changed = self.group_names.consume_title_dirty()
         except Exception:
             _names_changed = False
+        # ★ 改名同步：群改名 / 用户改名 ⇒ 会话标题若还等于旧名（我们自动写过的）就跟着改
+        try:
+            _gre = self.group_names.consume_renames()
+            _ire = self.identities.consume_renames()
+        except Exception:
+            _gre, _ire = [], []
+        if _gre or _ire:
+            try:
+                _mgr = getattr(self.ctx, "session_mgr", None)
+                if _mgr is not None:
+                    asyncio.get_running_loop().create_task(
+                        self._sync_renamed_titles(_gre, _ire, _mgr))
+            except Exception as exc:
+                logger.debug("[QQBOT-BRIDGE] 改名同步会话标题调度失败（忽略）: %s", exc)
         for name, adapter in adapters:
             try:
                 self._prefetch_group_names(
@@ -4635,6 +4649,66 @@ class QQOfficialGroupBridge(BasePlugin):
                 logger.debug("[QQBOT-BRIDGE] 写会话标题失败（%s）: %s", meth, exc)
                 continue
         return False
+
+    async def _sync_renamed_titles(self, gre: list, ire: list, mgr) -> None:
+        """群改名 / 用户改名 ⇒ 把**仍是旧名**的会话标题跟着改（用户自定义标题不动）。
+
+        只在标题 == 旧名时改（说明这个标题是我们/系统自动写的）；
+        与 `_backfill_worker`（只补 openid 标题）互补，保证前后端名字一致。
+        """
+        try:
+            sessions = await self._sessions_snapshot(mgr)
+            if not sessions:
+                return
+            fixed = 0
+            for adapter_name, gid, old, new in (gre or []):
+                for s in sessions:
+                    try:
+                        if str(getattr(s, "adapter_name", "")) != str(adapter_name):
+                            continue
+                        if str(getattr(s, "session_type", "")) != "gm":
+                            continue
+                        sid = str(getattr(s, "session_id", "") or "")
+                        bare = self._bare_id_from_session(sid) or sid
+                        if str(bare) != str(gid) and sid != str(gid):
+                            continue
+                        if str(getattr(s, "session_title", "") or "") != str(old):
+                            continue
+                        key = f"{adapter_name}:gm:{sid}"
+                        if await self._set_session_title(mgr, key, new):
+                            fixed += 1
+                            try:
+                                s.session_title = new
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+            for adapter_name, uid, old, new in (ire or []):
+                for s in sessions:
+                    try:
+                        if str(getattr(s, "adapter_name", "")) != str(adapter_name):
+                            continue
+                        if str(getattr(s, "session_type", "")) != "dm":
+                            continue
+                        sid = str(getattr(s, "session_id", "") or "")
+                        bare = self._bare_id_from_session(sid) or sid
+                        if str(bare) != str(uid) and sid != str(uid):
+                            continue
+                        if str(getattr(s, "session_title", "") or "") != str(old):
+                            continue
+                        key = f"{adapter_name}:dm:{sid}"
+                        if await self._set_session_title(mgr, key, new):
+                            fixed += 1
+                            try:
+                                s.session_title = new
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+            if fixed:
+                logger.info("[QQBOT-BRIDGE] 已同步 %d 个会话标题（群/用户改名）", fixed)
+        except Exception as exc:
+            logger.debug("[QQBOT-BRIDGE] 同步改名会话标题失败（忽略）: %s", exc)
 
     def _backfill_session_titles(self, name: str, adapter, force: bool = False) -> None:
         """把**已存在**会话的名字补成中文（群名 / 私聊昵称）—— 同步入口，后台执行。

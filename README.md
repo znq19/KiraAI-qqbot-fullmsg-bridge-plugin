@@ -643,7 +643,7 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 - **群昵称**：`author.member_nickname` 填进 `sender.group_nickname`（独立字段，不覆盖 `nickname`）。
 - **群名 miss 即拉**：3.x 新群首条消息不再等 15 秒巡检，立刻排队补拉。
 - **工具合并（15 → 7）**：`get_qq_group_info`（群信息+公告+机器人群内状态）、`get_qq_user_info`（用户资料+按名字搜人）、`manage_qq_group_admin`（禁言/名册/踢人/黑名单/加群申请 12 个 action，细项开关改为 action 级门禁）；`qq_button` 用 `target` 统一 4 个定位参数；`<suggest>` 并入 `<markdown suggest="A|B|C">`；标签描述压缩；工具描述去掉"无需管理员/官方拿不到…"等冗余与错误码，`recall_qq_msg` 修正「qqo- 展示 id 也能用」；补上 `admin_recall_others` 门禁（确认是他人消息且未开启时拒绝）。
-- **名字保鲜**：按钮点击者/成员事件/生命周期事件的名字改用官方用户资料接口（10 QPS）刷新，已知名字按 `name_refresh_seconds` 节流；群名按 `group_name_ttl_minutes`（默认 1 分钟）后台刷新（过期仍显示旧名，失败不丢名）。
+- **名字保鲜**：按钮点击者/成员事件/生命周期事件的名字改用官方用户资料接口（10 QPS）刷新，已知名字按 `name_refresh_seconds` 节流；群名按 `group_name_ttl_minutes`（默认 1 分钟）后台刷新（过期仍显示旧名，失败不丢名）；**群改名/用户改名后，标题仍等于旧名的会话会自动跟着改**（用户自定义标题不动）。
 - **修复**：撤回新错误码 40064009/40064010；多适配器 `V3Enhancer` 状态串号与 `publish_synthetic_event` 投错适配器；C2C 戳一戳不再误触发「输入中」。
 
 </details>

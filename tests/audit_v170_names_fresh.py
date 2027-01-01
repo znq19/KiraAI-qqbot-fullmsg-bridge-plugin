@@ -370,6 +370,49 @@ async def test_group_name_defaults_and_fair_queue():
     check("补拉按最久未更新优先（不饿死后面的群）", order == ["G1", "G3", "G2"], str(order))
 
 
+async def test_rename_title_sync():
+    print("\n[7] 改名后会话标题同步（前后端一致，用户自定义标题不动）")
+    a, p = _fresh_plugin()
+    p.group_names.remember("qqo", "G1", "旧群名")
+    p.group_names.remember("qqo", "G1", "新群名")
+    p.identities.remember("qqo", "dm", "U1", "旧昵称")
+    p.identities.remember("qqo", "dm", "U1", "新昵称")
+    gre = p.group_names.consume_renames()
+    ire = p.identities.consume_renames()
+    check("群改名被记录", gre == [("qqo", "G1", "旧群名", "新群名")], str(gre))
+    check("用户改名被记录", ire == [("qqo", "U1", "旧昵称", "新昵称")], str(ire))
+    check("consume 后清空", p.group_names.consume_renames() == []
+          and p.identities.consume_renames() == [])
+
+    class Mgr:
+        def __init__(self):
+            self.sessions = [
+                SimpleNamespace(adapter_name="qqo", session_type="gm", session_id="G1",
+                                session_title="旧群名"),
+                SimpleNamespace(adapter_name="qqo", session_type="gm", session_id="G2",
+                                session_title="用户自己改的群名"),
+                SimpleNamespace(adapter_name="qqo", session_type="dm", session_id="U1",
+                                session_title="旧昵称"),
+                SimpleNamespace(adapter_name="qqo", session_type="dm", session_id="U2",
+                                session_title="自定义备注"),
+            ]
+            self.updated = []
+
+        def get_session_info(self):
+            return self.sessions
+
+        def update_session_info(self, sid, title=None):
+            self.updated.append((sid, title))
+
+    mgr = Mgr()
+    await p._sync_renamed_titles(gre, ire, mgr)
+    got = dict(mgr.updated)
+    check("群改名：旧群名标题跟着改", got.get("qqo:gm:G1") == "新群名", str(mgr.updated))
+    check("私聊改名：旧昵称标题跟着改", got.get("qqo:dm:U1") == "新昵称", str(mgr.updated))
+    check("用户自定义标题不动", "qqo:gm:G2" not in got and "qqo:dm:U2" not in got,
+          str(mgr.updated))
+
+
 async def main():
     await test_button_and_lifecycle_names()
     await test_message_names_fresh()
@@ -377,6 +420,7 @@ async def main():
     await test_group_name_refresh_in_publish()
     await test_user_info_tool_updates_store()
     await test_group_name_defaults_and_fair_queue()
+    await test_rename_title_sync()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1

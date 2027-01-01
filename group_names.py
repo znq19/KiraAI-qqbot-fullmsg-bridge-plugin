@@ -79,6 +79,8 @@ class GroupInfoCache:
         #: 串行门闸（惰性创建：构造时可能还没事件循环）
         self._fetch_sem = None
         self._failed: set = set()
+        #: 改名记录：(adapter, gid) -> (旧名, 新名, ts)（会话标题同步用；有界）
+        self._renames: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._dirty = False
         #: 「有新群名学到」的信号：由 `_tick` 消费，用来重跑"会话标题回填"
         #: （否则 `_backfilled` 的"只跑一次"闸会让新名字永远进不了 WebUI 会话名）
@@ -147,12 +149,30 @@ class GroupInfoCache:
             self._names[key] = (clean, time.time())
             self._names.move_to_end(key)
             return
+        if prev is not None and prev[0]:
+            try:
+                self._renames[(str(adapter), str(group_id))] = (prev[0], clean, time.time())
+                while len(self._renames) > 200:
+                    self._renames.popitem(last=False)
+            except Exception:
+                pass
         self._names[key] = (clean, time.time())
         self._names.move_to_end(key)
         self._title_dirty = True          # ★ 有新名字 ⇒ 让巡检回填一次会话标题
         while len(self._names) > self.max_entries:
             self._names.popitem(last=False)
         self._dirty = True
+
+    def consume_renames(self) -> list:
+        """取出并清空群改名记录：[(adapter, gid, 旧名, 新名), ...]（会话标题同步用）。"""
+        out = []
+        try:
+            for (adapter, gid), (old, new, _ts) in list(self._renames.items()):
+                out.append((adapter, gid, old, new))
+            self._renames.clear()
+        except Exception:
+            pass
+        return out
 
     def consume_title_dirty(self) -> bool:
         """有新的群名学到吗？（读一次即清 —— 供巡检决定要不要回填会话标题）"""
