@@ -65,7 +65,15 @@ MD_REJECT_CODES = ("304036", "40034127", "40034011", "40034008", "40034009",
 
 def looks_like_md_reject(exc: Any) -> bool:
     text = str(exc)
-    return any(code in text for code in MD_REJECT_CODES)
+    if any(code in text for code in MD_REJECT_CODES):
+        return True
+    # 没有错误码、只有平台原文的场合（如 "markdown not allowed"）
+    low = text.lower()
+    if "markdown" in low and any(w in low for w in (
+            "not allowed", "no permission", "permission denied", "not support",
+            "unsupported", "无权限", "不支持")):
+        return True
+    return False
 
 
 class ApiSendPatcher:
@@ -212,6 +220,49 @@ class ApiSendPatcher:
             v = args[0]
         return str(v or "")
 
+    #: botpy 的 post_*_message 不认识的新字段（必须走 HTTP 直发，不能当 kwargs 传给 botpy）
+    _EXTRA_FIELDS = ("card", "suggest_prompt", "is_wakeup")
+
+    async def _raw_post(self, client: Any, is_group: bool, target: str, kwargs: dict):
+        """用官方 HTTP 接口直发（payload 含 botpy 不支持的字段时用）。
+
+        botpy 1.2.x 的 `post_group_message/post_c2c_message` 是**显式参数**签名
+        （没有 **kwargs，也没有 card/suggest_prompt/is_wakeup）—— 直接传这些关键字
+        会抛 TypeError（用户线上实测：`unexpected keyword argument 'card'`）。
+        这里按 botpy 自己的 payload 形状（locals() 全字段）拼好，再补上新字段。
+        """
+        api = getattr(client, "api", None) if client is not None else None
+        http = getattr(api, "_http", None) if api is not None else None
+        if http is None or not target:
+            return None
+        try:
+            from botpy.http import Route
+        except Exception:
+            return None
+        body = {
+            "msg_type": kwargs.get("msg_type", 0),
+            "content": kwargs.get("content"),
+            "embed": kwargs.get("embed"),
+            "ark": kwargs.get("ark"),
+            "message_reference": kwargs.get("message_reference"),
+            "media": kwargs.get("media"),
+            "msg_id": kwargs.get("msg_id"),
+            "msg_seq": kwargs.get("msg_seq", 1),
+            "event_id": kwargs.get("event_id"),
+            "markdown": kwargs.get("markdown"),
+            "keyboard": kwargs.get("keyboard"),
+        }
+        for k in self._EXTRA_FIELDS:
+            if k in kwargs:
+                body[k] = kwargs[k]
+        if is_group:
+            body["group_openid"] = target
+            route = Route("POST", "/v2/groups/{group_openid}/messages", group_openid=target)
+        else:
+            body["openid"] = target
+            route = Route("POST", "/v2/users/{openid}/messages", openid=target)
+        return await http.request(route, json=body)
+
     async def _send(self, adapter: Any, orig: Any, is_group: bool, flags: dict,
                     *args, _client: Any = None, **kwargs):
         # 作用域由 install 时的白名单（id(api)）保证 —— 补丁只挂在登记过的 api 上。
@@ -226,6 +277,17 @@ class ApiSendPatcher:
         keyboard = PENDING_KB.get()
         card = PENDING_CARD.get()
         suggest = PENDING_SUGGEST.get()
+
+        # 目标 id + 统一发送入口：含 botpy 不认识的字段（card/suggest_prompt/is_wakeup）
+        # 时走 HTTP 直发，其余仍走原来的 botpy 方法（零行为变化）。
+        target = self._target_of(args, kwargs, is_group)
+
+        async def _do_send(payload_kwargs):
+            if _client is not None and any(k in payload_kwargs for k in self._EXTRA_FIELDS):
+                res = await self._raw_post(_client, is_group, target, payload_kwargs)
+                if res is not None:
+                    return res
+            return await orig(*args, **payload_kwargs)
 
         # ③ 兼容原有行为：正文含 @ 标记 → 自动走 markdown
         auto_md = None
@@ -247,7 +309,7 @@ class ApiSendPatcher:
                 flags["card_logged"] = True
                 self.logger.info("[QQBOT-BRIDGE] 首次发送图文卡片（<card> 标签生效，msg_type=8）")
             try:
-                result = await orig(*args, **kwargs)
+                result = await _do_send(kwargs)
             except Exception as exc:
                 # 只有"卡片被平台拒绝"这类明确错误才回退；其它异常（网络超时等）
                 # 必须原样抛出 —— 否则可能把"已经发出去但响应失败"的卡片再发一遍纯文本。
@@ -267,9 +329,17 @@ class ApiSendPatcher:
                     self.logger.warning(
                         "[QQBOT-BRIDGE] 图文卡片发送失败（%s），已退回纯文本+链接",
                         str(exc)[:120])
-                    result = await orig(*args, **fb)
+                    result = await _do_send(fb)
                 except Exception:
                     raise exc
+            # 记住自己发的卡片消息（撤回门禁 / 引用识别）
+            try:
+                sent_id = result.get("id") if isinstance(result, dict) else None
+                if sent_id and target:
+                    self.plugin.remember_sent_ref(
+                        adapter, target, str(sent_id), _extract_ref_idx(result) or "", is_group)
+            except Exception:
+                pass
             return result
 
         # ③.2 单聊自动建议（suggest_prompt）：只挂 C2C 文本/Markdown
@@ -484,8 +554,13 @@ class ApiSendPatcher:
             try:
                 manager = getattr(self.plugin, "c2c_stream", None)
                 if manager is not None:
+                    # 流式收尾帧不支持 suggest_prompt：有建议时先把预览收尾（正文照常），
+                    # 没在预览就返回 None → 下面用 HTTP 直发带建议的消息。
+                    _skw = kwargs
+                    if kwargs.get("suggest_prompt"):
+                        _skw = {k: v for k, v in kwargs.items() if k != "suggest_prompt"}
                     streamed = await manager.maybe_stream(
-                        adapter, _client, self._target_of(args, kwargs, is_group), kwargs)
+                        adapter, _client, target, _skw)
                     if streamed is not None:
                         return streamed
             except Exception as exc:
@@ -494,7 +569,7 @@ class ApiSendPatcher:
         # ④ 发送（markdown 失败 → 退纯文本；suggest_prompt 被拒 → 去掉建议重试）
         if not target_md:
             try:
-                result = await orig(*args, **kwargs)
+                result = await _do_send(kwargs)
             except Exception as exc:
                 _e = str(exc)
                 _is_sug_reject = ("suggest" in _e.lower()
@@ -505,12 +580,12 @@ class ApiSendPatcher:
                     self.logger.warning(
                         "[QQBOT-BRIDGE] suggest_prompt 被平台拒绝（%s），已去掉建议重试",
                         str(exc)[:120])
-                    result = await orig(*args, **fb)
+                    result = await _do_send(fb)
                 else:
                     raise
         else:
             try:
-                result = await orig(*args, **kwargs)
+                result = await _do_send(kwargs)
             except Exception as exc:
                 _at_all = isinstance(target_md, str) and "qqbot-at-everyone" in target_md
                 if not looks_like_md_reject(exc) and not _at_all:
@@ -528,12 +603,11 @@ class ApiSendPatcher:
                         str(exc)[:120],
                         "并剥掉 @ 标记" if auto_md else "",
                     )
-                result = await orig(*args, **fallback)
+                result = await _do_send(fallback)
 
         # ⑤ 记住"机器人自己发的这条"的 ref_idx（以后才能引用它）
         try:
             sent_ref = _extract_ref_idx(result)
-            target = kwargs.get("group_openid") if is_group else kwargs.get("openid")
             sent_id = result.get("id") if isinstance(result, dict) else None
             if target and sent_id:
                 # ★ 即使没有 ref_idx 也要登记 sent id（撤回他人消息门禁 / 引用识别都要用）

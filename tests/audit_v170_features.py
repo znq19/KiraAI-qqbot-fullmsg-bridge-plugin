@@ -410,6 +410,79 @@ def test_api_send_extras():
         A.PENDING_SUGGEST.reset(tok)
     check("建议：群聊忽略", "suggest_prompt" not in orig3.calls[0])
 
+    # ---- 真实 botpy 1.2.x 签名兼容：card / suggest_prompt 必须走 HTTP 直发 ----
+    class StrictOrig:
+        """模拟 botpy 的 post_*_message：显式参数，不接受 card/suggest_prompt。"""
+        def __init__(self):
+            self.calls = []
+
+        async def __call__(self, group_openid=None, openid=None, msg_type=0, content=None,
+                           embed=None, ark=None, message_reference=None, media=None,
+                           msg_id=None, msg_seq=1, event_id=None, markdown=None,
+                           keyboard=None):
+            self.calls.append({"group_openid": group_openid, "openid": openid,
+                               "msg_type": msg_type, "content": content})
+            return {"id": "MID-STRICT"}
+
+    class FakeHTTP:
+        def __init__(self):
+            self.reqs = []
+
+        async def request(self, route, **kw):
+            self.reqs.append({"url": route.url, "json": kw.get("json")})
+            return {"id": "MID-HTTP"}
+
+    class FakeClient:
+        def __init__(self):
+            self.http = FakeHTTP()
+            self.api = SimpleNamespace(post_group_message=StrictOrig(),
+                                       post_c2c_message=StrictOrig(),
+                                       _http=self.http)
+
+    client = FakeClient()
+    strict = client.api.post_group_message
+    tok = A.PENDING_CARD.set({"type": "tuwen", "content": {"title": "T", "description": "D",
+                                                           "url": "https://x.y"}})
+    try:
+        res = asyncio.get_event_loop().run_until_complete(
+            patcher._send(None, strict, True, {}, _client=client, group_openid="G1",
+                          content="x", msg_type=0))
+    finally:
+        A.PENDING_CARD.reset(tok)
+    req = client.http.reqs[-1] if client.http.reqs else {}
+    body = req.get("json") or {}
+    check("卡片：botpy 签名下走 HTTP 直发（不把 card 传给 botpy）",
+          not strict.calls and "/v2/groups/G1/messages" in str(req.get("url"))
+          and body.get("msg_type") == 8 and body.get("card")
+          and body.get("group_openid") == "G1", f"{req} / strict={strict.calls}")
+    check("卡片：HTTP 直发返回结果被原样带回", isinstance(res, dict) and res.get("id") == "MID-HTTP",
+          str(res))
+
+    # 建议（C2C）也必须走 HTTP 直发
+    strict2 = client.api.post_c2c_message
+    tok = A.PENDING_SUGGEST.set(["聊聊天气"])
+    try:
+        asyncio.get_event_loop().run_until_complete(
+            patcher._send(None, strict2, False, {}, _client=client, openid="U1",
+                          content="hi", msg_type=0))
+    finally:
+        A.PENDING_SUGGEST.reset(tok)
+    body2 = (client.http.reqs[-1].get("json") if client.http.reqs else {}) or {}
+    check("建议：botpy 签名下走 HTTP 直发并带 suggest_prompt",
+          not strict2.calls and "/v2/users/U1/messages" in str(client.http.reqs[-1].get("url"))
+          and body2.get("suggest_prompt") == [{"text": "聊聊天气"}]
+          and body2.get("openid") == "U1", str(body2))
+
+    # 无额外字段时仍走原 botpy 方法（零行为变化）
+    n_before = len(client.http.reqs)
+    strict3 = client.api.post_group_message
+    asyncio.get_event_loop().run_until_complete(
+        patcher._send(None, strict3, True, {}, _client=client, group_openid="G1",
+                      content="plain", msg_type=0))
+    check("普通文本：仍走原 botpy 方法（不走 HTTP 直发）",
+          len(strict3.calls) == 1 and len(client.http.reqs) == n_before,
+          f"strict={len(strict3.calls)} http={len(client.http.reqs)}")
+
 
 # --------------------------------------------------------------------------- #
 # 6. 被动回复窗口补丁（自检让位 / 5 vs 50）

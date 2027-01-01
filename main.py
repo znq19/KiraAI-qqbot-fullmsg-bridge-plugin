@@ -131,6 +131,7 @@ from rich_content import (
 )
 from interactions import InteractionBridge
 from api_send import (
+    looks_like_md_reject,
     PENDING_CARD,
     PENDING_KB,
     PENDING_KB_SPEC,
@@ -789,6 +790,8 @@ class QQOfficialGroupBridge(BasePlugin):
 
         # ---- v1.7.0：戳一戳 / 生命周期事件 / 官方特有能力 / 禁言感知 ----
         self.nudge_enabled = bool(basic.get("nudge_enabled", True))
+        #: 戳一戳触发的那一轮回复不挂被动 msg_id（走主动消息）⇒ QQ 不会自动 @ 戳你的人
+        self.nudge_reply_without_anchor = bool(basic.get("nudge_reply_without_anchor", True))
         _nts = str(basic.get("nudge_text_style", "onebot") or "onebot").strip().lower()
         self.nudge_text_style = _nts if _nts in ("onebot", "platform") else "onebot"
         self.nudge_onebot_raw = bool(basic.get("nudge_onebot_raw", True))
@@ -994,6 +997,8 @@ class QQOfficialGroupBridge(BasePlugin):
         self._dm_last_in: dict = {}
         #: 名字刷新时间戳：(adapter, uid) -> monotonic（防按钮连点刷接口）
         self._name_refresh_at: dict = {}
+        #: 戳一戳触发的会话（用于"该轮回复不挂引用锚点"）：(adapter, gid) -> 到期 monotonic
+        self._poke_turns: dict = {}
         #: 最近一次成员详情接口返回的角色（group_id, member_id, role）
         self._last_member_role = None
         #: 互动召回已用周期：(target, bucket) -> ts
@@ -2414,6 +2419,158 @@ class QQOfficialGroupBridge(BasePlugin):
         except Exception:
             pass
 
+    def note_mute_from_http(self, adapter_name: str, group_id: str, detail: str = "") -> None:
+        """HTTP 层看到「机器人被禁言」错误时调用（核心会吞掉错误码，只有这一层看得到原文）。"""
+        try:
+            self.mute.note_failure(str(adapter_name), str(group_id))
+            if not getattr(self, "_mute_fail_logged", False):
+                self._mute_fail_logged = True
+                logger.warning(
+                    "[QQBOT-BRIDGE] 检测到机器人被禁言（%s）—— 已记录状态；"
+                    "下一次 LLM 请求会以非持久提示告诉模型（不额外发消息、不唤醒）",
+                    str(detail or "")[:80])
+        except Exception:
+            pass
+
+    def _note_poke_turn(self, adapter_name: str, group_id: str) -> None:
+        """记录"这个群刚被戳了"（该轮回复可按 nudge_reply_without_anchor 走主动消息）。"""
+        try:
+            if not group_id:
+                return
+            self._poke_turns[(str(adapter_name or ""), str(group_id))] = time.monotonic() + 600.0
+            while len(self._poke_turns) > 512:
+                self._poke_turns.pop(next(iter(self._poke_turns)))
+        except Exception:
+            pass
+
+    def _clear_poke_turn(self, adapter_name: str, group_id: str) -> None:
+        try:
+            self._poke_turns.pop((str(adapter_name or ""), str(group_id)), None)
+        except Exception:
+            pass
+
+    def _poke_turn_active(self, adapter, target_id: str) -> bool:
+        try:
+            name = str(getattr(getattr(adapter, "info", None), "name", "") or "")
+            key = (name, str(target_id or ""))
+            until = float(self._poke_turns.get(key, 0.0) or 0.0)
+            if until <= 0:
+                return False
+            if time.monotonic() >= until:
+                self._poke_turns.pop(key, None)
+                return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_poke_notice(msg) -> bool:
+        try:
+            if not getattr(msg, "is_notice", False):
+                return False
+            raw = getattr(msg, "raw_message", None)
+            if isinstance(raw, dict) and raw.get("qqbot_nudge"):
+                return True
+            chain = getattr(msg, "chain", None) or []
+            text = "".join(str(getattr(e, "text", "") or "") for e in chain)
+            return text.startswith("[Poke ")
+        except Exception:
+            return False
+
+    def _mark_turn_poke(self, event) -> None:
+        """每轮 LLM 请求开始时：按触发消息是不是戳一戳，设置/清除该群"戳一戳轮次"标记。"""
+        try:
+            session = getattr(event, "session", None)
+            if session is None or str(getattr(session, "session_type", "")) != "gm":
+                return
+            msgs = getattr(event, "messages", None)
+            if not isinstance(msgs, (list, tuple)) or not msgs:
+                return          # 拿不到消息列表（旧版）→ 保留 apply 时设的标记
+            gid = str(getattr(session, "peer_id", "") or getattr(session, "session_id", "") or "")
+            aname = str(getattr(getattr(event, "adapter", None), "name", "") or "")
+            if gid and self._is_poke_notice(msgs[-1]):
+                self._note_poke_turn(aname, gid)
+            elif gid:
+                self._clear_poke_turn(aname, gid)
+        except Exception:
+            pass
+
+    async def _send_no_anchor(self, adapter, target_id, is_group, original, chain,
+                              *args, pass_is_group: bool = True, **kwargs):
+        """群聊回复不挂被动 msg_id（按主动消息发送）⇒ QQ 不会自动 @ 提问者。
+
+        只有 `nudge_reply_without_anchor` 打开、且当前是「戳一戳触发的那一轮」时生效：
+        * 临时摘掉核心记着的"最新被动回复 id"，核心就会按主动消息发送（不带 msg_id）；
+        * 主动消息失败（如群主关闭了「机器人主动在群聊内发言」）→ 还原并退回被动回复，
+          消息绝不丢；
+        * 发送结束无论成败都还原，后续被动回复/计数不受影响。
+        """
+        async def _call():
+            if pass_is_group:
+                return await original(target_id, chain, is_group, *args, **kwargs)
+            return await original(target_id, chain, *args, **kwargs)
+
+        if (not is_group
+                or not getattr(self, "nudge_reply_without_anchor", True)
+                or not self._poke_turn_active(adapter, target_id)):
+            return await _call()
+        # 本条是显式引用回复（chain 里有 Reply）：保留被动锚点 —— QQ 的引用要它，
+        # 而且"主动消息 + message_reference"平台是否支持没保证（别冒丢消息的险）。
+        try:
+            if any(isinstance(el, Reply) for el in (chain or [])):
+                return await _call()
+        except Exception:
+            pass
+        holders = []
+        try:
+            cap = self._capability_of(adapter)
+            if cap is not None:
+                holders.append(cap)
+        except Exception:
+            pass
+        holders.append(adapter)
+        saved = []
+        for h in holders:
+            try:
+                d = getattr(h, "_group_reply_ids", None)
+                if isinstance(d, dict) and str(target_id) in d:
+                    saved.append((d, str(target_id), d.pop(str(target_id))))
+            except Exception:
+                continue
+        if not saved:
+            return await _call()
+
+        def _restore():
+            for d, k, v in saved:
+                try:
+                    if k not in d:
+                        d[k] = v
+                except Exception:
+                    pass
+
+        try:
+            res = await _call()
+        except Exception:
+            _restore()
+            raise
+        if res is not None and bool(getattr(res, "ok", True)):
+            _restore()
+            return res
+        _restore()
+        _err = str(getattr(res, "err", "") or "")
+        # 只有"主动消息不可用/被拒"才退回被动；网络超时等不确定失败**不重试**
+        # （否则可能把已经发出去的再发一遍 ⇒ 重复消息）。
+        _retryable = (
+            "needs a valid received message" in _err
+            or "needs a received message" in _err
+            or "proactive messages are disabled" in _err
+            or "40034105" in _err or "40034100" in _err
+        )
+        if not _retryable:
+            return res
+        logger.debug("[QQBOT-BRIDGE] 群聊无锚点发送失败（%s）→ 退回被动回复", _err[:80])
+        return await _call()
+
     def _note_inbound_dm(self, target_id: str) -> None:
         """记录私聊最近一次入站时间（互动召回窗口判定用）。"""
         try:
@@ -2745,7 +2902,8 @@ class QQOfficialGroupBridge(BasePlugin):
                            type(exc).__name__, exc)
         try:
             from media_types import install_http_guard as _install_guard
-            if _install_guard(client, logger, self):
+            _an = str(getattr(getattr(adapter, "info", None), "name", "") or name)
+            if _install_guard(client, logger, self, adapter_name=_an):
                 if not self._media_guards:
                     logger.info(
                         "[QQBOT-BRIDGE] 媒体安全网已就位（HTTP 层）：即便上面的媒体包装失效，"
@@ -3006,6 +3164,12 @@ class QQOfficialGroupBridge(BasePlugin):
             adapter.publish(event)
         except Exception as exc:
             logger.warning("[QQBOT-BRIDGE] 发布戳一戳事件失败: %s", exc)
+        try:
+            if is_group and info.get("to_self"):
+                self._note_poke_turn(str(getattr(getattr(adapter, "info", None), "name", "") or name),
+                                     str(info.get("group_id") or ""))
+        except Exception:
+            pass
         return True
 
     async def _on_event(self, adapter, name: str, payload, kind: str, is_group: bool):
@@ -3388,7 +3552,9 @@ class QQOfficialGroupBridge(BasePlugin):
                 from media_coerce import coerce_media_chain, restore_media_chain
                 chain, _swapped = coerce_media_chain(chain, self.sticker_tags)
                 try:
-                    return await _orig(target_id, chain)
+                    return await bridge._send_no_anchor(
+                        adapter, target_id, _is_group, _orig, chain,
+                        pass_is_group=False)
                 finally:
                     restore_media_chain(chain, _swapped)
                     try:
@@ -5206,7 +5372,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     _t3s = PENDING_SUGGEST.set(None)
                     res_media = None
                     try:
-                        res_media = await original(target_id, _media_chain, is_group, *args, **kwargs)
+                        res_media = await self._send_no_anchor(
+                            adapter, target_id, is_group, original, _media_chain,
+                            *args, **kwargs)
                     except Exception as _exc:
                         logger.warning(
                             "[QQBOT-BRIDGE] 拆分后**媒体那条**发送失败（%s: %s）——"
@@ -5223,7 +5391,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     # 第二条：正文 + 按钮（不带引用，避免两条都挂同一条引用）
                     _t3 = QUOTE_REF.set(None)
                     try:
-                        res_kb = await original(target_id, _rest_chain, is_group, *args, **kwargs)
+                        res_kb = await self._send_no_anchor(
+                            adapter, target_id, is_group, original, _rest_chain,
+                            *args, **kwargs)
                     finally:
                         QUOTE_REF.reset(_t3)
                     if res_kb is not None and bool(getattr(res_kb, "ok", True)):
@@ -5231,7 +5401,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     if res_media is not None and bool(getattr(res_media, "ok", True)):
                         return res_media
                     return res_kb if res_kb is not None else res_media
-                result = await original(target_id, send_message_obj, is_group, *args, **kwargs)
+                result = await self._send_no_anchor(
+                    adapter, target_id, is_group, original, send_message_obj,
+                    *args, **kwargs)
             finally:
                 QUOTE_REF.reset(ref_token)
                 PENDING_KB_SPEC.reset(_spec_token)   # 审计修复：这条路径原来漏了重置
@@ -5558,6 +5730,28 @@ class QQOfficialGroupBridge(BasePlugin):
             _patched._kira_bridge_orig = orig
             setattr(api, method_name, _patched)
             patched.append((api, method_name, orig))
+    async def _proactive_post(self, client: Any, is_group: bool, target_id: str,
+                              payload: dict) -> Any:
+        """主动消息发送：payload 含 botpy 不认识的字段（card/suggest_prompt/is_wakeup）
+        时用 HTTP 直发（botpy 1.2.x 的 post_*_message 是显式参数，传了会 TypeError）。"""
+        extra = any(k in payload for k in ("card", "suggest_prompt", "is_wakeup"))
+        if extra:
+            api = getattr(client, "api", None) if client is not None else None
+            http = getattr(api, "_http", None) if api is not None else None
+            if http is not None:
+                from botpy.http import Route
+                if is_group:
+                    route = Route("POST", "/v2/groups/{group_openid}/messages",
+                                  group_openid=target_id)
+                    body = {"group_openid": str(target_id), **payload}
+                else:
+                    route = Route("POST", "/v2/users/{openid}/messages", openid=target_id)
+                    body = {"openid": str(target_id), **payload}
+                return await http.request(route, json=body)
+        if is_group:
+            return await client.api.post_group_message(group_openid=target_id, **payload)
+        return await client.api.post_c2c_message(openid=target_id, **payload)
+
     async def _proactive_send(self, adapter, target_id, send_message_obj, is_group):
         client = adapter.get_client()
         if client is None:
@@ -5678,10 +5872,7 @@ class QQOfficialGroupBridge(BasePlugin):
             payload["markdown"] = {"content": content}
             payload["content"] = None
         try:
-            if is_group:
-                result = await client.api.post_group_message(group_openid=target_id, **payload)
-            else:
-                result = await client.api.post_c2c_message(openid=target_id, **payload)
+            result = await self._proactive_post(client, is_group, target_id, payload)
         except Exception as exc:
             try:
                 if is_group and is_mute_error(exc):
@@ -5690,27 +5881,30 @@ class QQOfficialGroupBridge(BasePlugin):
                         str(target_id))
             except Exception:
                 pass
-            if payload.get("is_wakeup"):
+            # 超时/连接中断等"不确定失败"**不重试**（消息可能已发出 ⇒ 重试会重复）
+            _exc_text = str(exc)
+            _timeout_like = (
+                "Timeout" in type(exc).__name__
+                or "timeout" in _exc_text.lower()
+                or "timed out" in _exc_text.lower()
+            )
+            if payload.get("is_wakeup") and not _timeout_like:
                 # 互动召回被拒 → 去掉 is_wakeup 重试一次（退回普通主动消息）
                 try:
                     payload.pop("is_wakeup", None)
                     _wake_used = False
-                    if is_group:
-                        result = await client.api.post_group_message(group_openid=target_id, **payload)
-                    else:
-                        result = await client.api.post_c2c_message(openid=target_id, **payload)
+                    result = await self._proactive_post(client, is_group, target_id, payload)
                     exc = None
                 except Exception as exc3:
                     exc = exc3
             if exc is None:
                 pass
-            elif md_text is not None:
+            elif md_text is not None and (
+                    looks_like_md_reject(exc)
+                    or "qqbot-at-everyone" in str(md_text)):
                 try:
                     payload = {"msg_type": 0, "content": strip_at_markup(md_text), "msg_seq": 1}
-                    if is_group:
-                        result = await client.api.post_group_message(group_openid=target_id, **payload)
-                    else:
-                        result = await client.api.post_c2c_message(openid=target_id, **payload)
+                    result = await self._proactive_post(client, is_group, target_id, payload)
                     logger.warning(
                         "[QQBOT-BRIDGE] 主动 markdown 发送失败（%s），已退回纯文本并剥掉 @ 标记", exc
                     )
@@ -5890,6 +6084,11 @@ async def on_llm_request(self, event, request, tag_set, *_, **__):
     # ★ 顺手学昵称（3.0 上桥接不接管消息事件，这里是唯一能看到"谁来消息了"的地方）
     try:
         self._learn_peer_from_event(event)
+    except Exception:
+        pass
+    # ★ 按本轮触发消息标记/清除"戳一戳轮次"（决定回复要不要挂引用锚点）
+    try:
+        self._mark_turn_poke(event)
     except Exception:
         pass
     """ON_LLM_REQUEST：注入 L1 工具 + markdown/keyboard 标签 + 3.0 增量。

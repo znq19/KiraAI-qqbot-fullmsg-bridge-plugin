@@ -1,4 +1,4 @@
-# KiraAI-qqbot-fullmsg-bridge-plugin/QQ官方bot增强 v1.7.0
+# KiraAI-qqbot-fullmsg-bridge-plugin/QQ官方bot增强 v1.7.1
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI-qqbot-fullmsg-bridge-plugin)
 
@@ -155,6 +155,7 @@ websocket 回调最外层就被丢掉了 —— 报错是它唯一的痕迹。
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `nudge_enabled` | 开 | 戳一戳增强总开关：把官方 `message_type=104` 原地转成 OneBot 同款 notice（可唤醒、可被 S/Z 的戳一戳逻辑识别）。关掉退回旧行为 |
+| `nudge_reply_without_anchor` | 开 | **戳一戳回复不挂引用锚点**：戳一戳触发的那一轮回复按主动消息发送（不带 msg_id）→ QQ 不会自动加「@戳你的人」；需群主开启「机器人主动在群聊内发言」，只消耗少量主动额度；被拒自动退回被动回复（会带 @）。其他正常聊天仍走被动回复，不耗额度 |
 | `nudge_text_style` | `onebot` | 正文样式：`onebot`＝`[Poke 用户openid(用户昵称)动作你]`（文案取平台真实字段，不改写）；`platform`＝直接用平台整句（如「小华戳了戳你」） |
 | `nudge_onebot_raw` | 开 | 在 `raw_message` 里补 OneBot `notify/poke` 兼容字段（S/Z、anti-harass、midflight 的戳一戳识别/骚扰屏蔽生效） |
 | `nudge_bot_sender_ignore` | 开 | 忽略机器人发起的戳（防回环） |
@@ -628,6 +629,17 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 ## 更新日志
 
 <details open>
+<summary><b>v1.7.1</b> — 卡片/建议/召回走 HTTP 直发（修 botpy TypeError）+ 禁言感知修复 + 配置中文名 + 戳一戳回复去自动 @</summary>
+
+- **修复（线上）**：botpy 1.2.x 的 `post_*_message` 是显式参数签名（没有 `card`/`suggest_prompt`/`is_wakeup`）⇒ 图文卡片/单聊建议/互动召回发送必报 TypeError；现这些字段改走官方 HTTP 直发（其余消息仍走 botpy 方法，零行为变化）；卡片/建议被拒的重试与回退同样走直发。
+- **修复（线上）**：核心把 40054002 转成 `Failed to send ... (ServerError)`（错误码/原文丢失）⇒ 禁言感知永远匹配不到；现改在 HTTP 安全网层识别（错误码或「机器人被禁言/群被禁言」文案），记录后下一次 LLM 请求注入非持久提示，发送成功/到期清除。
+- **配置**：v1.7.0 新增的 27 个配置项补上中文显示名（如「群动态新鲜期（秒）」）。
+- **新增 `nudge_reply_without_anchor`（默认开）**：戳一戳触发的那一轮回复按主动消息发送（不带 msg_id）→ QQ 不会自动加「@戳你的人」；只影响戳一戳回复（少量主动额度），被拒自动退回被动；其他聊天仍走被动回复不耗额度。
+- 全量 77 套件 3.x 通过（2033 项，0 失败）。
+
+</details>
+
+<details>
 <summary><b>v1.7.0</b> — 戳一戳（nudge）/ 生命周期事件 / 官方特有能力 / 禁言感知 / 被动窗口对齐</summary>
 
 ### 新增

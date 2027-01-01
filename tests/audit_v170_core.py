@@ -289,6 +289,330 @@ class FakeClientStub:
         _http = SimpleNamespace(request=None)
 
 
+async def test_proactive_extra_fields():
+    print("\n[7] 主动消息：card/suggest_prompt/is_wakeup 走 HTTP 直发（botpy 不支持这些字段）")
+    import smoke_v3 as S
+
+    a = S.make_adapter()
+    p = S.make_plugin(a)
+
+    class Http:
+        def __init__(self):
+            self.reqs = []
+
+        async def request(self, route, **kw):
+            self.reqs.append({"url": route.url, "json": kw.get("json")})
+            return {"id": "P-HTTP"}
+
+    class StrictApi:
+        def __init__(self, http):
+            self._http = http
+            self.calls = []
+
+        async def post_group_message(self, group_openid=None, msg_type=0, content=None,
+                                     embed=None, ark=None, message_reference=None, media=None,
+                                     msg_id=None, msg_seq=1, event_id=None, markdown=None,
+                                     keyboard=None):
+            self.calls.append({"group_openid": group_openid, "msg_type": msg_type,
+                               "content": content})
+            return {"id": "P-API"}
+
+        async def post_c2c_message(self, openid=None, msg_type=0, content=None,
+                                   embed=None, ark=None, message_reference=None, media=None,
+                                   msg_id=None, msg_seq=1, event_id=None, markdown=None,
+                                   keyboard=None):
+            self.calls.append({"openid": openid, "msg_type": msg_type, "content": content})
+            return {"id": "P-API"}
+
+    http = Http()
+    client = SimpleNamespace(api=StrictApi(http))
+
+    r1 = await p._proactive_post(client, True, "G1",
+                                 {"msg_type": 8, "card": {"type": "tuwen", "content": {}},
+                                  "msg_seq": 1})
+    j1 = http.reqs[-1]["json"] if http.reqs else {}
+    check("主动卡片：走 HTTP 直发（不把 card 传给 botpy）",
+          r1.get("id") == "P-HTTP" and "/v2/groups/G1/messages" in http.reqs[-1]["url"]
+          and j1.get("card") and j1.get("group_openid") == "G1" and not client.api.calls,
+          f"{j1} / api={client.api.calls}")
+
+    n = len(http.reqs)
+    r2 = await p._proactive_post(client, True, "G1", {"msg_type": 0, "content": "hi", "msg_seq": 1})
+    check("主动普通文本：仍走 botpy 方法",
+          r2.get("id") == "P-API" and len(http.reqs) == n and client.api.calls, str(client.api.calls))
+
+    await p._proactive_post(client, False, "U1",
+                            {"msg_type": 0, "content": "hi", "msg_seq": 1,
+                             "suggest_prompt": [{"text": "A"}]})
+    j3 = http.reqs[-1]["json"]
+    check("主动建议（C2C）：HTTP 直发带 suggest_prompt",
+          j3.get("suggest_prompt") == [{"text": "A"}] and j3.get("openid") == "U1", str(j3))
+
+    await p._proactive_post(client, True, "G1", {"msg_type": 0, "content": "hi",
+                                                  "msg_seq": 1, "is_wakeup": True})
+    j4 = http.reqs[-1]["json"]
+    check("互动召回：HTTP 直发带 is_wakeup", j4.get("is_wakeup") is True, str(j4))
+
+
+
+async def test_mute_from_http_guard():
+    print("\n[8] 禁言感知：核心吞掉错误码时由 HTTP 层识别（ServerError 原文）")
+    from botpy.http import Route
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    _isolate(plugin)
+
+    class Http:
+        def __init__(self):
+            self.mode = "mute"
+
+        async def request(self, route, **kw):
+            if self.mode == "mute":
+                raise RuntimeError("消息发送失败, 机器人被禁言")
+            if self.mode == "muted_group":
+                raise RuntimeError("群被禁言或者机器人被禁言")
+            return {"id": "OK"}
+
+    http = Http()
+    client = SimpleNamespace(api=SimpleNamespace(_http=http))
+    import media_types
+    ok = media_types.install_http_guard(client, None, plugin, adapter_name="qqo")
+    check("HTTP 安全网已安装", ok)
+
+    raised = False
+    try:
+        await http.request(
+            Route("POST", "/v2/groups/{group_openid}/messages", group_openid="G1"),
+            json={"msg_type": 0, "content": "x"})
+    except RuntimeError:
+        raised = True
+    check("真实异常原样上抛（不吞、不重发）", raised)
+    check("HTTP 层识别「机器人被禁言」并记录状态", plugin.mute.is_muted("qqo", "G1"))
+
+    ev = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
+    req = FakeReq()
+    await plugin.on_llm_request(ev, req, S.FakeTagSet())
+    by_name = {getattr(p, "name", ""): p for p in req.user_prompt}
+    check("下一次 LLM 请求注入禁言非持久提示",
+          "qqbot_mute_notice" in by_name
+          and "被禁言" in by_name["qqbot_mute_notice"].content
+          and by_name["qqbot_mute_notice"].persist is False,
+          str(list(by_name)))
+
+    http.mode = "muted_group"
+    try:
+        await http.request(
+            Route("POST", "/v2/groups/{group_openid}/messages", group_openid="G2"),
+            json={"msg_type": 0, "content": "x"})
+    except RuntimeError:
+        pass
+    check("「群被禁言或者机器人被禁言」也能识别", plugin.mute.is_muted("qqo", "G2"))
+
+    # 发送成功 → 清状态
+    plugin._note_send_result(adapter, "G1", True, SimpleNamespace(ok=True, err=""))
+    check("发送成功后清除禁言状态", not plugin.mute.is_muted("qqo", "G1"))
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
+
+async def test_nudge_reply_without_anchor():
+    print("\n[9] 戳一戳回复不挂引用锚点（nudge_reply_without_anchor，默认开）")
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+
+    check("默认开启 nudge_reply_without_anchor", bool(plugin.nudge_reply_without_anchor) is True)
+
+    # ① 不是戳一戳触发的普通回复 → 照旧被动回复（不耗主动额度）
+    adapter._group_reply_ids = {"G1": "RID1"}
+    calls = []
+
+    async def orig_ok(target, chain, is_group, *a, **k):
+        calls.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    res0 = await plugin._send_no_anchor(adapter, "G1", True, orig_ok, [])
+    check("普通回复：仍带 msg_id（被动回复，不耗额度）",
+          calls == ["RID1"] and res0.ok, str(calls))
+
+    # ② 戳一戳触发的这一轮 → 摘掉 reply id（主动消息，不带 msg_id → 无自动 @）
+    calls.clear()
+    plugin._note_poke_turn("qqo", "G1")
+    res = await plugin._send_no_anchor(adapter, "G1", True, orig_ok, [])
+    check("戳一戳轮次：发送时临时摘掉 reply id（主动消息）",
+          calls == [None] and res.ok, str(calls))
+    check("发送后还原 reply id（后续被动回复不受影响）",
+          adapter._group_reply_ids.get("G1") == "RID1")
+
+    # ③ 主动消息被拒 → 自动退回被动回复（消息不丢）
+    adapter._group_reply_ids = {"G2": "RID2"}
+    calls2 = []
+
+    async def orig_reject(target, chain, is_group, *a, **k):
+        rid = adapter._group_reply_ids.get(target)
+        calls2.append(rid)
+        if rid is None:
+            return SimpleNamespace(ok=False, err="40034105 主动消息无权限")
+        return SimpleNamespace(ok=True, err="")
+
+    plugin._note_poke_turn("qqo", "G2")
+    res2 = await plugin._send_no_anchor(adapter, "G2", True, orig_reject, [])
+    check("主动被拒 → 退回被动回复（第二次带 msg_id）",
+          calls2 == [None, "RID2"] and res2.ok and adapter._group_reply_ids.get("G2") == "RID2",
+          str(calls2))
+
+    # ③.0 旧核心提示 "needs a received message..."（2.x 措辞）也回退被动
+    adapter._group_reply_ids = {"G2A": "RID2A"}
+    calls2a = []
+
+    async def orig_old_core(target, chain, is_group, *a, **k):
+        rid = adapter._group_reply_ids.get(target)
+        calls2a.append(rid)
+        if rid is None:
+            return SimpleNamespace(
+                ok=False, err="QQ official bot needs a received message before replying to this conversation")
+        return SimpleNamespace(ok=True, err="")
+
+    plugin._note_poke_turn("qqo", "G2A")
+    res2a = await plugin._send_no_anchor(adapter, "G2A", True, orig_old_core, [])
+    check("旧核心 needs a received message → 也回退被动",
+          calls2a == [None, "RID2A"] and res2a.ok, str(calls2a))
+
+    # ③.1 不确定失败（超时/ServerError 无码）→ 不退回被动（防重复发送）
+    adapter._group_reply_ids = {"G2B": "RID2B"}
+    calls2b = []
+
+    async def orig_timeout(target, chain, is_group, *a, **k):
+        rid = adapter._group_reply_ids.get(target)
+        calls2b.append(rid)
+        return SimpleNamespace(ok=False, err="Failed to send QQ official message (TimeoutError)")
+
+    plugin._note_poke_turn("qqo", "G2B")
+    res2b = await plugin._send_no_anchor(adapter, "G2B", True, orig_timeout, [])
+    check("超时等不确定失败：不重试（防重复发送）",
+          calls2b == [None] and not res2b.ok and adapter._group_reply_ids.get("G2B") == "RID2B",
+          str(calls2b))
+
+    # ④ 普通消息到达 → 清除戳一戳标记（后续回复恢复被动）
+    plugin._clear_poke_turn("qqo", "G1")
+    adapter._group_reply_ids = {"G1": "RID1"}
+    calls3 = []
+
+    async def orig_plain(target, chain, is_group, *a, **k):
+        calls3.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "G1", True, orig_plain, [])
+    check("清除标记后恢复被动回复", calls3 == ["RID1"], str(calls3))
+
+    # ⑤ 开关关闭：戳一戳轮次也走被动回复
+    plugin.nudge_reply_without_anchor = False
+    plugin._note_poke_turn("qqo", "G1")
+    calls4 = []
+
+    async def orig_off(target, chain, is_group, *a, **k):
+        calls4.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "G1", True, orig_off, [])
+    check("开关关：戳一戳轮次也走被动回复", calls4 == ["RID1"], str(calls4))
+
+    # ③.2 带显式引用（<reply>）的消息：保留被动锚点（不摘 id）
+    from core.chat.message_elements import Reply as _Reply
+    plugin._note_poke_turn("qqo", "G2C")
+    adapter._group_reply_ids = {"G2C": "RID2C"}
+    calls2c = []
+
+    async def orig_quote(target, chain, is_group, *a, **k):
+        calls2c.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "G2C", True, orig_quote, [_Reply("qqo-x")])
+    check("戳一戳轮次里的显式引用回复：仍带 msg_id（不破坏引用）",
+          calls2c == ["RID2C"], str(calls2c))
+
+    # ⑦ 每轮按触发消息标记（on_llm_request 调 _mark_turn_poke）
+    plugin._clear_poke_turn("qqo", "G1")
+    ev_poke = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
+    ev_poke.messages = [SimpleNamespace(is_notice=True,
+                                         raw_message={"qqbot_nudge": True}, chain=[])]
+    plugin._mark_turn_poke(ev_poke)
+    check("触发消息是戳一戳 → 标记本轮", plugin._poke_turn_active(adapter, "G1"))
+    ev_norm = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
+    ev_norm.messages = [SimpleNamespace(is_notice=False, raw_message=None, chain=[])]
+    plugin._mark_turn_poke(ev_norm)
+    check("下一轮普通消息 → 清除标记（后续回复恢复被动）",
+          not plugin._poke_turn_active(adapter, "G1"))
+
+    # ⑥ 私聊不受影响（不碰 _direct_reply_ids）
+    plugin.nudge_reply_without_anchor = True
+    adapter._direct_reply_ids = {"U1": "DRID1"}
+    calls5 = []
+
+    async def orig_dm(target, chain, is_group, *a, **k):
+        calls5.append(adapter._direct_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "U1", False, orig_dm, [])
+    check("私聊不适用（_direct_reply_ids 原样保留）",
+          calls5 == ["DRID1"] and adapter._direct_reply_ids.get("U1") == "DRID1",
+          str(calls5))
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
+
+async def test_proactive_no_duplicate():
+    print("\n[10] 主动消息：超时等不确定失败不重试（防重复）；明确被拒才回退")
+    from rich_content import MarkdownText
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    calls = []
+
+    async def boom(**kw):
+        calls.append(kw)
+        raise TimeoutError("timed out")
+
+    adapter.client.api.post_group_message = boom
+    res = await plugin._proactive_send(adapter, "G1", [MarkdownText("hi")], True)
+    check("主动 md 超时：只请求一次、不退回纯文本重发",
+          len(calls) == 1 and not res.ok, f"calls={len(calls)} ok={getattr(res,'ok',None)}")
+
+    # 明确被拒（304036 无 markdown 权限）→ 回退纯文本（这是预期行为）
+    calls2 = []
+
+    async def reject_md(**kw):
+        calls2.append(kw)
+        if kw.get("msg_type") == 2:
+            raise RuntimeError("304036 no markdown permission")
+        return {"id": "OK1"}
+
+    adapter.client.api.post_group_message = reject_md
+    res2 = await plugin._proactive_send(adapter, "G1", [MarkdownText("hi")], True)
+    check("主动 md 被拒（304036）：回退纯文本一次",
+          len(calls2) == 2 and res2.ok and calls2[-1].get("msg_type") == 0,
+          f"calls={len(calls2)}")
+
+    # 互动召回（is_wakeup）超时 → 不重试
+    calls3 = []
+
+    async def c2c_timeout(**kw):
+        calls3.append(kw)
+        raise TimeoutError("timed out")
+
+    adapter.client.api.post_c2c_message = c2c_timeout
+    adapter.client.api._http = None      # 走 botpy 方法分支（模拟真实 c2c 调用）
+    plugin._dm_last_in["U1"] = time.time()
+    plugin.wakeup_enabled = True
+    from core.chat.message_elements import Text as _Text
+    res3 = await plugin._proactive_send(adapter, "U1", [_Text("hi")], False)
+    check("主动召回超时：只请求一次（不重试）", len(calls3) == 1, f"calls={len(calls3)}")
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
 async def main():
     await test_lifecycle_runtime()
     await test_prompt_injection()
@@ -296,6 +620,10 @@ async def main():
     await test_multi_adapter_routing()
     await test_reply_window_real_core()
     await test_chunked_wrapper()
+    await test_proactive_extra_fields()
+    await test_mute_from_http_guard()
+    await test_nudge_reply_without_anchor()
+    await test_proactive_no_duplicate()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1

@@ -429,6 +429,19 @@ def test_descriptions():
     check("card 描述保留限制与互斥", all(x in R.CARD_TAG_DESCRIPTION for x in (
         "1-50", "1-200", "https", "不要再混")))
 
+    # 配置项显示名：每个字段都要有中文名（不能直接拿英文 key 当标题）
+    import json as _json
+    import re as _re
+    import pathlib as _pl
+    _sch = _json.loads((_pl.Path(ROOT) / "schema.json").read_text(encoding="utf-8"))
+    _bad_names = []
+    for _sec in _sch.values():
+        for _k, _f in (_sec.get("fields") or {}).items():
+            _nm = str(_f.get("name") or "")
+            if (not _nm) or _nm == _k or not _re.search(r"[\u4e00-\u9fff]", _nm):
+                _bad_names.append(f"{_k}={_nm!r}")
+    check("配置项都有中文显示名（不拿 key 当标题）", not _bad_names, str(_bad_names[:6]))
+
 
 def test_budget():
     print("\n[9] 体积预算")

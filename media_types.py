@@ -42,6 +42,7 @@ import asyncio
 import base64
 import contextvars
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -890,7 +891,45 @@ def _install_fail(reason: str, logger: Any) -> None:
         pass
 
 
-def install_http_guard(client: Any, logger: Any = None, plugin: Any = None) -> bool:
+def _note_mute_from_exception(plugin: Any, adapter_name: str, route: Any, exc: Exception) -> None:
+    """HTTP 层兜底：识别"机器人被禁言"错误并记进禁言状态。
+
+    为什么必须在这一层：核心 `_send_message` 把异常转成
+    `KiraIMSentResult(ok=False, err="Failed to send QQ official message (ServerError)")`
+    —— 错误码/原文都丢了；只有 HTTP 层还能看到平台原文（「机器人被禁言」）。
+    """
+    if plugin is None:
+        return
+    try:
+        from mute_state import is_mute_error
+
+        if not is_mute_error(exc):
+            return
+        _path = str(getattr(route, "path", "") or "")
+        if not (_path.endswith("/messages") or _path.endswith("/files")
+                or _path.endswith("/stream_messages")):
+            return                      # 只在"发消息/传文件"这类接口上判禁言，别的接口不管
+        params = getattr(route, "parameters", None) or {}
+        gid = str(params.get("group_openid") or params.get("group_id") or "")
+        if not gid:
+            path = str(getattr(route, "path", "") or "")
+            mt = re.search(r"/groups/([^/]+)", path)
+            gid = mt.group(1) if mt else ""
+        if not gid:
+            return
+        fn = getattr(plugin, "note_mute_from_http", None)
+        if callable(fn):
+            fn(adapter_name, gid, str(exc)[:120])
+        else:
+            mute = getattr(plugin, "mute", None)
+            if mute is not None:
+                mute.note_failure(adapter_name, gid)
+    except Exception:
+        pass
+
+
+def install_http_guard(client: Any, logger: Any = None, plugin: Any = None,
+                       adapter_name: str = "") -> bool:
     """挂「媒体安全网」到 `client.api._http.request`。幂等、可还原。
 
     返回是否已就位。任何异常都不向外抛（安全网本身绝不影响正常请求）。
@@ -918,7 +957,9 @@ def install_http_guard(client: Any, logger: Any = None, plugin: Any = None) -> b
     else:
         orig = current
 
-    async def _guarded(route, *args, _orig=orig, **kwargs):
+    _guard_adapter = str(adapter_name or "")
+
+    async def _guarded_core(route, *args, _orig=orig, **kwargs):
         """安全网入口。
 
         ⚠⚠ 结构契约（2026-10-09 血的教训）：**真实请求的异常绝不能被吞** ——
@@ -949,9 +990,18 @@ def install_http_guard(client: Any, logger: Any = None, plugin: Any = None) -> b
                 logger.debug("[QQBOT-BRIDGE] 媒体安全网自身出错（放行原请求）")
             return await _orig(route, *args, **kwargs)
 
+    async def _guarded(route, *args, _orig=orig, **kwargs):
+        """外层：任何请求的真实异常都先给禁言感知看一眼，再原样上抛（不吞、不重发）。"""
+        try:
+            return await _guarded_core(route, *args, _orig=_orig, **kwargs)
+        except Exception as exc:
+            _note_mute_from_exception(plugin, _guard_adapter, route, exc)
+            raise
+
     setattr(_guarded, "_kira_bridge_guard", True)
     setattr(_guarded, "_kira_bridge_guard_orig", orig)
     setattr(_guarded, "_kira_bridge_guard_plugin", plugin)
+    setattr(_guarded, "_kira_bridge_guard_adapter", _guard_adapter)
     try:
         http.request = _guarded
     except Exception:

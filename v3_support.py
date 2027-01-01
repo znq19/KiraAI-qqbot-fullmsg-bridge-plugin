@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 from nudge import (
+    RESULT_CONVERTED,
     RESULT_DROP,
     RESULT_NATIVE,
     RESULT_SKIP,
@@ -442,6 +443,17 @@ class V3Enhancer:
             self.logger.info(
                 "[QQBOT-BRIDGE] 检测到核心已原生处理戳一戳（事件已是 notice）——"
                 "桥接不重复转换、不重发，只做同事件增强（raw/真实 action/群昵称/过滤）")
+        # ★ 戳一戳触发的这一轮：记下"该群刚被戳"（回复可按配置不挂引用锚点，避免 QQ 自动 @）
+        try:
+            if (result in (RESULT_CONVERTED, RESULT_NATIVE)
+                    and info.get("to_self") and info.get("is_group")):
+                gid = str(info.get("group_id") or "")
+                if not gid and isinstance(pending.get("message"), dict):
+                    gid = str(pending["message"].get("group_openid") or "")
+                if gid:
+                    plugin._note_poke_turn(str(st.get("adapter_name") or ""), gid)
+        except Exception:
+            pass
         return result
 
     def _self_id_str(self, st: dict, event: Any) -> str:
