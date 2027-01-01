@@ -5,7 +5,7 @@
 
 三段链路：
   ① 平台推事件 → 我们渲染成一行 `[System ...]` 文本 → 作为一条 notice 消息进对话
-  ② 模型看到有人申请 → 调 `manage_qq_group_join_request(action="list")`
+  ② 模型看到有人申请 → 调 `manage_qq_group_join_request(action="join_list")`
   ③ 模型拿到 member_id → 调 `action="approve"/"decline"`
 """
 
@@ -132,6 +132,8 @@ def main():
     adapter.client.api._http = FakeHTTP()
 
     class Ctx:
+        _bridge_plugin = type("P", (), {"admin_join_approval": True})()
+
         class M:
             def get_adapter(self, n):
                 return adapter
@@ -151,10 +153,10 @@ def main():
 
     tool = [t for t in AT.build_tools(
         {"admin_tools_enabled": True, "join_approval_enabled": True})
-        if t.name == "manage_qq_group_join_request"][0](ctx=Ctx())
+        if t.name == "manage_qq_group_admin"][0](ctx=Ctx())
     loop = asyncio.new_event_loop()
 
-    listed = loop.run_until_complete(tool.execute(E(), action="list"))
+    listed = loop.run_until_complete(tool.execute(E(), action="join_list"))
     print("    action=list 的返回值：")
     for line in listed.splitlines():
         print("      " + line)
@@ -170,7 +172,7 @@ def main():
     print("③ 模型做审批 → 实际发出的请求")
     print("─" * 74)
     approved = loop.run_until_complete(tool.execute(
-        E(), action="approve", member_id="FE003FAF76C4", join_request_id="AURi8Rr6"))
+        E(), action="join_approve", user_id="FE003FAF76C4", join_request_id="AURi8Rr6"))
     print(f"    approve → 模型看到：{approved!r}")
     print(f"    实际发出：{calls[-1]['m']} {calls[-1]['u']}")
     print(f"             body={calls[-1]['j']}")
@@ -182,7 +184,7 @@ def main():
 
     calls.clear()
     declined = loop.run_until_complete(tool.execute(
-        E(), action="decline", member_id="BAD001",
+        E(), action="join_decline", user_id="BAD001",
         reason="来路不明", also_blacklist=True))
     print(f"\n    decline → 模型看到：{declined!r}")
     print(f"    实际发出：{calls[-1]['j']}")

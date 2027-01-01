@@ -48,8 +48,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -267,6 +269,120 @@ _URL_CACHE: dict = {}
 _LOCAL_CACHE: dict = {}
 _URL_TTL = 600.0
 _LOCAL_TTL = 240.0
+
+# ---- 素材管理（qqbot-media://，官方特有：90 天滑动有效、100 张、≤10MB）----
+_MATERIAL_ENABLED = True
+_MATERIAL_CACHE: dict = {}
+_MATERIAL_CACHE_PATH: Optional[str] = None
+_MATERIAL_LAST_SAVE = 0.0
+_MATERIAL_MAX_BYTES = 10 * 1024 * 1024
+_MATERIAL_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+
+def set_material_enabled(enabled: bool) -> None:
+    global _MATERIAL_ENABLED
+    _MATERIAL_ENABLED = bool(enabled)
+
+
+def set_material_cache_path(path: str) -> None:
+    """设置素材 URL 缓存文件（磁盘持久化，重启后仍复用 90 天有效的 qqbot-media）。"""
+    global _MATERIAL_CACHE_PATH, _MATERIAL_CACHE
+    _MATERIAL_CACHE_PATH = str(path or "") or None
+    _MATERIAL_CACHE = {}
+    if not _MATERIAL_CACHE_PATH:
+        return
+    try:
+        with open(_MATERIAL_CACHE_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            _MATERIAL_CACHE = {str(k): str(v) for k, v in data.items() if k and v}
+    except Exception:
+        _MATERIAL_CACHE = {}
+
+
+def _save_material_cache(logger=None) -> None:
+    global _MATERIAL_LAST_SAVE
+    if not _MATERIAL_CACHE_PATH:
+        return
+    now = time.time()
+    if now - _MATERIAL_LAST_SAVE < 20:
+        return
+    _MATERIAL_LAST_SAVE = now
+    try:
+        tmp = _MATERIAL_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_MATERIAL_CACHE, fh, ensure_ascii=False)
+        os.replace(tmp, _MATERIAL_CACHE_PATH)
+    except Exception as exc:
+        if logger is not None:
+            logger.debug("[QQBOT-BRIDGE] 保存素材缓存失败（忽略）: %s", exc)
+
+
+async def _material_try_upload(client: Any, data: bytes, name: str,
+                               logger: Any = None) -> Optional[str]:
+    """把图片上传到「素材管理」拿到 qqbot-media:// 引用（失败返回 None）。"""
+    if not _MATERIAL_ENABLED or not data:
+        return None
+    if len(data) > _MATERIAL_MAX_BYTES:
+        return None
+    try:
+        mime = sniff_image_mime(data, name or "")
+    except Exception:
+        mime = ""
+    if mime not in _MATERIAL_TYPES:
+        return None
+    try:
+        md5 = hashlib.md5(data).hexdigest()
+    except Exception:
+        return None
+    cached = _MATERIAL_CACHE.get(md5)
+    if cached:
+        return cached
+    try:
+        api = getattr(client, "api", None)
+        http = getattr(api, "_http", None) if api is not None else None
+        if http is None:
+            return None
+        from botpy.http import Route
+
+        sha1 = hashlib.sha1(data).hexdigest()
+        ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+               "image/webp": ".webp"}.get(mime, ".png")
+        fname = name if (name and "." in name) else (f"img{ext}")
+        prep = await _route_request(
+            api, Route("POST", "/v2/media-images/prepare"), json={
+                "file_name": fname, "file_size": len(data), "content_type": mime,
+                "md5": md5, "sha1": sha1,
+            })
+        upload_id = _get(prep, "upload_id")
+        purl = _get(prep, "presigned_url")
+        if not upload_id or not purl:
+            return None
+        import aiohttp
+        async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=60)) as sess:
+            async with sess.put(str(purl), data=data,
+                                headers={"Content-Type": mime}) as resp:
+                if resp.status >= 300:
+                    raise RuntimeError(f"material PUT HTTP {resp.status}")
+        done = await _route_request(
+            api, Route("POST", "/v2/media-images/complete"),
+            json={"upload_id": str(upload_id), "md5": md5})
+        url = str(_get(done, "url") or "").strip()
+        if not url.startswith("qqbot-media://"):
+            return None
+        _MATERIAL_CACHE[md5] = url
+        while len(_MATERIAL_CACHE) > 200:
+            _MATERIAL_CACHE.pop(next(iter(_MATERIAL_CACHE)))
+        await asyncio.to_thread(_save_material_cache, logger)
+        if logger is not None:
+            logger.info("[QQBOT-BRIDGE] markdown 图片已存入官方素材库（qqbot-media，90 天可复用）")
+        return url
+    except Exception as exc:
+        if logger is not None:
+            logger.debug("[QQBOT-BRIDGE] 素材管理上传失败（回退分片上传）: %s: %s",
+                         type(exc).__name__, str(exc)[:120])
+        return None
 
 
 def _cache_get(cache: dict, key: str):
@@ -922,6 +1038,13 @@ async def upload_local_to_public_url(
         if logger is not None:
             logger.debug("[QQBOT-BRIDGE] 读本地图片失败: %s", exc)
         return None
+    try:
+        mat = await _material_try_upload(client, data, os.path.basename(file_path),
+                                         logger=logger)
+        if mat:
+            return mat
+    except Exception:
+        pass
     return await _upload_bytes_to_qq(client, target_id, is_group, data,
                                      os.path.basename(file_path), logger=logger)
 
@@ -958,8 +1081,14 @@ async def upload_remote_to_public_url(
     size = _image_size_from_bytes(data)
     # 太大的图先压缩（官方软限制：图片 20 MB，超过会降级成"文件"）
     data, name = await _shrink_if_needed(data, url, logger=logger)
-    pub = await _upload_bytes_to_qq(client, target_id, is_group, data, name,
-                                    logger=logger)
+    pub = None
+    try:
+        pub = await _material_try_upload(client, data, name, logger=logger)
+    except Exception:
+        pub = None
+    if not pub:
+        pub = await _upload_bytes_to_qq(client, target_id, is_group, data, name,
+                                        logger=logger)
     if want_size:
         return pub, size
     return pub

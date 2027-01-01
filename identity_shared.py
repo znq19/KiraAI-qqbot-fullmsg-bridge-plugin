@@ -51,7 +51,7 @@ class IdentityStore:
     真正的写盘由插件用 ``asyncio.to_thread`` 调 :meth:`save`。
     """
 
-    __slots__ = ("path", "max_entries", "_store", "_dirty", "_roles", "_selfs")
+    __slots__ = ("path", "max_entries", "_store", "_dirty", "_roles", "_selfs", "_renames")
 
     #: 数据格式版本（v3 = 角色按群存 + 机器人自身进通讯录；v2 = 角色全局；v1 = 按场景隔离）
     FORMAT = 3
@@ -69,6 +69,8 @@ class IdentityStore:
         self._roles: "OrderedDict[str, str]" = OrderedDict()
         #: 机器人自己的 (adapter|uid) —— 从 mentions 的 is_you 学到
         self._selfs: set = set()
+        #: 改名记录：(adapter, uid) -> (旧名, 新名, 时间戳)（供会话标题同步用；有界）
+        self._renames: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._dirty = False
         if path:
             self.load()
@@ -99,6 +101,13 @@ class IdentityStore:
             prev = store.get(key)
             if prev is None or prev[0] != nickname:
                 self._dirty = True          # 新记录 or 改名
+                if prev is not None and prev[0]:
+                    try:
+                        self._renames[(str(adapter), str(uid))] = (prev[0], nickname, now)
+                        while len(self._renames) > 200:
+                            self._renames.popitem(last=False)
+                    except Exception:
+                        pass
             store[key] = (nickname, now)
             store.move_to_end(key)
             while len(store) > self.max_entries:
@@ -111,6 +120,17 @@ class IdentityStore:
         store.move_to_end(key)
         store[key] = (item[0], now)         # 刷新热度，避免被 LRU 淘汰
         return item[0]
+
+    def consume_renames(self) -> list:
+        """取出并清空改名记录：[(adapter, uid, 旧名, 新名), ...]（会话标题同步用）。"""
+        out = []
+        try:
+            for (adapter, uid), (old, new, _ts) in list(self._renames.items()):
+                out.append((adapter, uid, old, new))
+            self._renames.clear()
+        except Exception:
+            pass
+        return out
 
     def lookup_any(self, uid: str) -> Optional[str]:
         """跨适配器找一个 id 的昵称（key 形如 `adapter|uid`；适配器名不一致时兜底）。
@@ -166,7 +186,7 @@ class IdentityStore:
         文档写"不含 @ 机器人自身"，但**实际会带**，形如
         ``{"id": "…", "is_you": true, "bot": true, "username": "香里"}``。
         所以这里**必须跳过 `is_you=True`** —— 否则机器人自己会被当成群成员
-        写进通讯录，`find_qq_group_member` 就会把机器人自己搜出来。
+        写进通讯录，`get_qq_user_info`（keyword 搜人）就会把机器人自己搜出来。
         （机器人自己的名字另有专门用途：`learn_self_from_mentions` 认自己。）
 
         :returns: 新学到/更新了几条。
@@ -218,6 +238,16 @@ class IdentityStore:
             self._roles.popitem(last=False)
         self._dirty = True
         return True
+
+    def remember_role(self, adapter: str, uid: str, role: str, group_id: str = "") -> bool:
+        """公开的"记角色"入口（成员详情接口返回 member_role 时用；按群存）。"""
+        if not uid or not role:
+            return False
+        try:
+            return bool(self._remember_role(str(adapter), str(uid), str(role),
+                                            str(group_id or "")))
+        except Exception:
+            return False
 
     def is_self(self, adapter: str, uid: str) -> bool:
         """这个 uid 是不是机器人自己（由 mentions 的 is_you 学到）。"""

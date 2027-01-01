@@ -53,9 +53,8 @@ class QQButtonTool(BaseTool):
 
     name = "qq_button"
     description = (
-        "按钮账本：查账或管理你发过的报名/抢位按钮。"
-        "action=stats 查账（谁点了、各几次、剩几个名额、是否截止）｜close 立刻截止｜"
-        "reset 清空重开｜extend 加名额或延时。用 label 或 message_id 指定按钮，不唯一时列候选。"
+        "按钮账本：stats 查账（谁点了/剩多少名额/是否截止）｜close 截止｜reset 重开｜"
+        "extend 加名额或延时。target 定位按钮（活动名 / #编号 / 消息 id / 按钮 id），不唯一会列候选。"
     )
     parameters = {
         "type": "object",
@@ -63,17 +62,19 @@ class QQButtonTool(BaseTool):
             "action": {
                 "type": "string",
                 "enum": ["stats", "close", "reset", "extend"],
-                "description": "stats 查账｜close 截止｜reset 重开｜extend 加名额/延时",
+                "description": "要做的操作",
             },
-            **_SELECTORS,
-            "limit": {"type": "integer", "description": "stats: 最多列几人（默认 20）"},
-            "add_slots": {"type": "integer", "description": "extend: 加几个名额"},
-            "minutes": {"type": "integer", "description": "extend: 延时分钟"},
-            "reason": {"type": "string", "description": "close: 原因（可省）"},
+            "target": {
+                "type": "string",
+                "description": "活动名、#编号（如 #2）、消息 id（qqo-…）或按钮 id（如 b1）",
+            },
+            "limit": {"type": "integer", "description": "stats 最多列几人，默认 20"},
+            "add_slots": {"type": "integer", "description": "extend 加几个名额"},
+            "minutes": {"type": "integer", "description": "extend 延时多少分钟"},
+            "reason": {"type": "string", "description": "close 原因（可省）"},
             "scope": {"type": "string", "enum": ["session", "all"],
-                      "description": "查找范围：session=当前会话（默认）；all=所有会话"},
-            "session": {"type": "string", "description": "目标会话 openid 前缀（防重名时点名）"},
-            "ref": {"type": "string", "description": "账本编号（形如 #2，查账时显示的那个）"},
+                      "description": "session=当前会话（默认）；all=所有会话"},
+            "session": {"type": "string", "description": "scope=all 时按会话 openid 前缀过滤（可省）"},
         },
         "required": ["action"],
     }
@@ -159,7 +160,7 @@ class QQButtonTool(BaseTool):
     def _candidate_text(cands: List[Any], head: str = "") -> str:
         import time as _t
 
-        lines = [head or "命中不唯一，从下面挑一个（下次带上 label / message_id / scope=all）："]
+        lines = [head or "命中不唯一，从下面挑一个（下次带上 target 或 scope=all）："]
         for p in cands:
             lab = p.get("label") or "（无名字）"
             sess = str(p.get("session") or "").strip() or (str(p.get("sid") or "")[:12] + "…")
@@ -171,14 +172,45 @@ class QQButtonTool(BaseTool):
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ #
+    def _resolve_target(self, event, target: str, scope: str, session: str) -> dict:
+        """把统一的 target 解析成 label / button_id / message_id / ref 之一。"""
+        tgt = str(target or "").strip()
+        if not tgt:
+            return {}
+        if tgt.startswith("#"):
+            return {"ref": tgt[1:].strip() or tgt}
+        if tgt.startswith("qqo-"):
+            return {"message_id": tgt}
+        # 先当活动名找（命中或有候选都走 label 路径）；找不到再当按钮 id
+        try:
+            _plugin, store = self._store(event)
+            if store is not None:
+                for sid in self._sids(event):
+                    hit, cands = store.find(sid, label=tgt, scope=scope,
+                                            sid_prefix=session)
+                    if hit is not None or cands:
+                        return {"label": tgt}
+        except Exception:
+            pass
+        return {"button_id": tgt}
+
     async def execute(self, event, *args, action: str = "stats", label: str = "",
                       button_id: str = "", message_id: str = "", limit: int = 20,
                       add_slots: int = 0, minutes: int = 0, reason: str = "",
                       scope: str = "session", session: str = "", ref: str = "",
-                      **kwargs) -> str:
+                      target: str = "", **kwargs) -> str:
         act = str(action or "stats").strip().lower()
         if act not in ("stats", "close", "reset", "extend"):
             return f"未知 action={action}（可用：stats / close / reset / extend）"
+        if target and not (label or button_id or message_id or ref):
+            try:
+                _t = self._resolve_target(event, target, scope, session)
+                label = _t.get("label", label)
+                button_id = _t.get("button_id", button_id)
+                message_id = _t.get("message_id", message_id)
+                ref = _t.get("ref", ref)
+            except Exception:
+                label = str(target)
         try:
             if act == "stats":
                 return self._stats(event, label=label, button_id=button_id,

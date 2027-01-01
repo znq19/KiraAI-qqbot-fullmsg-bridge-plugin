@@ -339,11 +339,17 @@ def normalize_outgoing_markup(text: str, style: str = "legacy"):
 def strip_at_markup(text: str) -> str:
     """把正文里的 @ 标记整个去掉（markdown 发不出去时的兜底）。
 
-    宁可少一个 @，也不要把 `<qqbot-at-user id="…" />` 这种标签原样发到群里。
+    宁可少一个 @，也不要把 `<qqbot-at-user id="…" />` 这种标签原样发到群里；
+    ``<qqbot-at-everyone />`` 换成纯文本「@全体成员」（保留语义）。
     """
-    if not text or ("<@" not in text and "qqbot-at-user" not in text):
+    if not text:
         return text
-    return OUTGOING_AT_MARKUP_RE.sub("", text)
+    has_everyone = "qqbot-at-everyone" in text or "<@all>" in text
+    if "<@" not in text and "qqbot-at-user" not in text and not has_everyone:
+        return text
+    out = OUTGOING_AT_MARKUP_RE.sub("", text)
+    out = re.sub(r"<qqbot-at-everyone\s*/?>|<@all>", "@全体成员", out)
+    return out
 
 def render_plain_at(text: str, name_of) -> tuple[str, bool]:
     """把正文里的 @ 标记降级成 ``@昵称`` 纯文本（at_mode=text）。
@@ -351,7 +357,8 @@ def render_plain_at(text: str, name_of) -> tuple[str, bool]:
     ``name_of(pid)`` 由调用方提供（查通讯录 / 昵称缓存）。返回 ``(新文本, 是否改动)``。
     """
     if not text or (
-        "<@" not in text and "qqbot-at-user" not in text and "qqbot-at-all" not in text
+        "<@" not in text and "qqbot-at-user" not in text
+        and "qqbot-at-all" not in text and "qqbot-at-everyone" not in text
     ):
         return text, False
     changed = False
@@ -369,7 +376,7 @@ def render_plain_at(text: str, name_of) -> tuple[str, bool]:
         return "@" + (str(name).strip() if name else "群友")
 
     fixed = OUTGOING_AT_MARKUP_RE.sub(_sub, text)
-    fixed = re.sub(r"<qqbot-at-all\s*/?>|<@all>", "@全体成员", fixed)
+    fixed = re.sub(r"<qqbot-at-all\s*/?>|<qqbot-at-everyone\s*/?>|<@all>", "@全体成员", fixed)
     return fixed, changed or fixed != text
 
 def at_mode_for(is_quote_reply: bool, at_mode: str, reply_at_mode: str) -> str:
@@ -1014,6 +1021,17 @@ def build_event(
                 display_id = ""
 
     ts = int(now if now is not None else time.time())
+    # ★ 群名片（member_nickname）只填 sender.group_nickname（独立字段，不覆盖 nickname）
+    _card = ""
+    if is_group:
+        try:
+            _card = str(author.get("member_nickname") or "").strip()
+        except Exception:
+            _card = ""
+    try:
+        _sender = User(user_id=uid, nickname=nickname, group_nickname=_card or None)
+    except TypeError:
+        _sender = User(user_id=uid, nickname=nickname)
     event = KiraMessageEvent(
         adapter=adapter.info,
         **elements_kw(KiraMessageEvent, adapter_supported_elements(adapter)),
@@ -1021,7 +1039,7 @@ def build_event(
             timestamp=ts,
             group=Group(group_id=target_id,
                         group_name=(group_name or target_id)) if is_group else None,
-            sender=User(user_id=uid, nickname=nickname),
+            sender=_sender,
             is_mentioned=is_mentioned,
             message_id=display_id or message_id,
             self_id=adapter.app_id,

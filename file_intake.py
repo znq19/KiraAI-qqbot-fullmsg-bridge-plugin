@@ -126,19 +126,15 @@ class ReadAttachedFileTool(BaseTool):
 
     name = "read_qq_attached_file"
     description = (
-        "读取用户刚发给机器人的文件内容（当前这条消息里带的文件）。"
-        "适合文本类文件：txt、md、json、csv、代码、配置等。"
-        "不需要管理员权限。"
-        "注意：只能读**当前这条消息**附带的文件；图片、语音、视频不用调这个工具"
-        "（它们的内容模型已经能直接看到）。"
-        "如果是压缩包、Office 文档、PDF 等二进制文件，本工具只会告诉你文件名和大小。"
+        "读取当前消息附带的文本类文件（txt/md/json/csv/代码/配置）；二进制文件只返回"
+        "文件名和大小。图片/语音/视频无需调用（已直接可见）。"
     )
     parameters = {
         "type": "object",
         "properties": {
             "file_name": {
                 "type": "string",
-                "description": "可选。要读的文件名（消息里有多个文件时用来指定）；留空读第一个",
+                "description": "多个文件时指定文件名；留空读第一个",
             },
         },
     }

@@ -44,7 +44,8 @@ def _gen_of(path: pathlib.Path) -> str:
 
 #: 各世代的常见落地位置（按顺序找）
 _CANDIDATES = {
-    "3": ["/var/minis/shared/kira30", "/var/minis/shared/kira_fw_v3",
+    "3": ["/var/minis/shared/kira357", "/var/minis/shared/kira355",
+          "/var/minis/shared/kira30", "/var/minis/shared/kira_fw_v3",
           "/var/minis/workspace/kira30"],
     "2": ["/var/minis/shared/kira_fw", "/var/minis/shared/kira_v2",
           "/var/minis/workspace/kira_fw"],
@@ -108,6 +109,7 @@ def peers() -> pathlib.Path:
     """对照用的第三方插件源码目录（不存在时调用方应跳过）。"""
     env = os.environ.get("KIRA_PEERS")
     for c in ([env] if env else []) + ["/var/minis/shared/peer_plugins",
+                                       "/var/minis/shared/peers",
                                        "/var/minis/shared", str(BRIDGE.parent)]:
         if c and (pathlib.Path(c) / "compat_accelerator").exists():
             return pathlib.Path(c)
@@ -135,7 +137,8 @@ def ref_dir() -> pathlib.Path:
 def peers_dir() -> pathlib.Path:
     """S 版 / Z 版对照仓库（`sustained` / `zchat`）；不存在时跳过。"""
     env = os.environ.get("KIRA_PEERS2")
-    for c in ([env] if env else []) + ["/var/minis/shared/peers2", "/tmp/peers2"]:
+    for c in ([env] if env else []) + ["/var/minis/shared/peers2",
+                                       "/var/minis/shared/peers", "/tmp/peers2"]:
         if c and pathlib.Path(c).is_dir():
             return pathlib.Path(c)
     return _MISSING

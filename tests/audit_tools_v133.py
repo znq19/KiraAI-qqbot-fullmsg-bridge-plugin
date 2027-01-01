@@ -86,16 +86,12 @@ def main():
     print("\n[3] 默认配置下注册的工具（关键：不能有管理工具）")
     names = [t.name for t in A.build_tools({})]
     print("     ", names)
-    ADMIN_TOOLS = {
-        "set_qq_group_ban", "get_group_mute_state", "manage_qq_group_join_request",
-        "kick_qq_group_member", "get_qq_group_member_roster",
-        "manage_qq_group_blacklist",
-    }
+    ADMIN_TOOLS = {"manage_qq_group_admin"}
     leak = ADMIN_TOOLS & set(names)
     check("★ 默认配置下没有任何需要权限的工具", not leak, str(leak))
     check("默认含撤回", "recall_qq_msg" in names)
     check("默认含群信息", "get_qq_group_info" in names)
-    check("默认含找人", "find_qq_group_member" in names)
+    check("默认含找人（get_qq_user_info）", "get_qq_user_info" in names)
     check("默认含读文件", "read_qq_attached_file" in names)
     check("★ 默认不含发文件工具（避免与框架原生重复）",
           "send_qq_file" not in names)
@@ -106,12 +102,14 @@ def main():
         "recall_enabled": True, "group_info_enabled": True,
         "member_query_enabled": True, "receive_files": True,
         "bot_state_enabled": True,
+        "user_info_enabled": True, "group_announce_enabled": True,
+        "share_link_enabled": True,
         "admin_tools_enabled": True, "mute_enabled": True,
         "mute_state_enabled": True, "join_approval_enabled": True,
         "kick_enabled": True, "roster_enabled": True, "blacklist_enabled": True,
     }
     allnames = [t.name for t in A.build_tools(allcfg)]
-    check("★ 全开时所有 11 个工具都注册", len(allnames) == 11, str(allnames))
+    check("★ 全开时 6 个合并工具都注册", len(allnames) == 6, str(allnames))
     check("★ 管理工具全部就位", ADMIN_TOOLS <= set(allnames), str(ADMIN_TOOLS - set(allnames)))
 
     # ---------------- 5. 总闸语义：单开细项但总闸关 => 不注册 ----------------
@@ -120,8 +118,7 @@ def main():
                  "join_approval_enabled": True, "kick_enabled": True}
     got = [t.name for t in A.build_tools(only_mute)]
     check("★ 总闸关时，细项即使打开也不注册",
-          not ({"set_qq_group_ban", "manage_qq_group_join_request",
-                "kick_qq_group_member"} & set(got)), str(got))
+          "manage_qq_group_admin" not in set(got), str(got))
 
     # ---------------- 6. 内邀自动探测 ----------------
     print("\n[6] 内邀端点自动探测与降级")

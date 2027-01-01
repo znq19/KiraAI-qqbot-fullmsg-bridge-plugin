@@ -116,18 +116,26 @@ from llm_stream_bridge import LLMStreamBridge
 import sticker_support
 from group_names import GroupInfoCache
 from rich_content import (
+    CARD_TAG_DESCRIPTION,
+    CardMarker,
     KEYBOARD_TAG_DESCRIPTION,
     KeyboardMarker,
     MarkdownText,
     MARKDOWN_TAG_DESCRIPTION,
-    split_markdown_and_keyboard,
+    SuggestMarker,
+    SUGGEST_HINT,
+    split_outgoing_markers,
+    validate_card,
     validate_keyboard,
+    validate_suggest,
 )
 from interactions import InteractionBridge
 from api_send import (
+    PENDING_CARD,
     PENDING_KB,
     PENDING_KB_SPEC,
     PENDING_MD,
+    PENDING_SUGGEST,
     QUOTE_REF,
     ApiSendPatcher,
 )
@@ -135,6 +143,14 @@ import button_policy
 from admin_tools import build_tools as build_admin_tools
 from button_tools import build_button_tools
 from v3_support import V3Enhancer
+from nudge import NudgeEnvStore, parse_nudge, apply_nudge_event, RESULT_DROP
+from lifecycle import (
+    LIFECYCLE_EVENTS,
+    NEEDS_PARSER as LIFECYCLE_NEEDS_PARSER,
+    body_of as lifecycle_body_of,
+    describe_event as describe_lifecycle_event,
+)
+from mute_state import MuteStateStore, is_mute_error
 
 from qqbot_bridge import (
     EVENT_C2C_MESSAGE,
@@ -630,6 +646,12 @@ class QQOfficialGroupBridge(BasePlugin):
         self.pinned_self_openid = str(basic.get("self_openid", "") or "").strip()
         # ---- 新增：群名 / markdown / 键盘 / 互动 / 群管理工具（默认全开） ----
         self.group_name_enabled = bool(basic.get("group_name_enabled", True))
+        try:
+            self.group_name_ttl_minutes = float(basic.get("group_name_ttl_minutes", 1) or 0)
+        except (TypeError, ValueError):
+            self.group_name_ttl_minutes = 1.0
+        if not (0.0 <= self.group_name_ttl_minutes <= 43200.0):
+            self.group_name_ttl_minutes = 1.0
         #: 把**已存在**会话的名字也补成中文（只改名字仍是 openid 的）
         self.backfill_session_titles = bool(basic.get("backfill_session_titles", True))
         self.markdown_enabled = bool(basic.get("markdown_enabled", True))
@@ -728,6 +750,28 @@ class QQOfficialGroupBridge(BasePlugin):
         self.join_request_notice_enabled = bool(
             admin.get("admin_join_request_notice", False))
         self.receive_files = bool(member.get("receive_files", True))
+        #: 名字刷新最短间隔（秒）：按钮点击/成员事件等合成事件里，已知名字多久去官方
+        #: 用户资料接口刷一次（0 = 每次都刷；名字永远以最新为准）。
+        try:
+            self.name_refresh_seconds = float(member.get("name_refresh_seconds", 60) or 0)
+        except (TypeError, ValueError):
+            self.name_refresh_seconds = 60.0
+        if not (0.0 <= self.name_refresh_seconds <= 3600.0):
+            self.name_refresh_seconds = 60.0
+        # ---- v1.7.0：用户资料 / 群公告 / 头像识别（都无需权限，默认开）----
+        self.user_info_enabled = bool(member.get("user_info_enabled", True))
+        self.group_announce_enabled = bool(member.get("group_announce_enabled", True))
+        self.user_info_lookup = bool(member.get("user_info_lookup", True))
+        self.user_avatar_describe = bool(member.get("user_avatar_describe", True))
+        try:
+            self.avatar_desc_cache_seconds = max(0, int(member.get("avatar_desc_cache_seconds", 60) or 0))
+        except (TypeError, ValueError):
+            self.avatar_desc_cache_seconds = 60
+        try:
+            self.avatar_desc_timeout = max(5, min(int(member.get("avatar_desc_timeout", 20) or 20), 60))
+        except (TypeError, ValueError):
+            self.avatar_desc_timeout = 20
+        self.avatar_desc_prompt = str(member.get("avatar_desc_prompt", "") or "").strip()
 
         # 群管理总闸（默认关）+ 各细项
         self.admin_tools_enabled = bool(admin.get("admin_tools_enabled", False))
@@ -743,6 +787,42 @@ class QQOfficialGroupBridge(BasePlugin):
         #: 那会连"能收消息"这个基本盘一起搞挂。单独开关 + 自愈还原。
         self.extra_intents = bool(basic.get("extra_intents", True))
 
+        # ---- v1.7.0：戳一戳 / 生命周期事件 / 官方特有能力 / 禁言感知 ----
+        self.nudge_enabled = bool(basic.get("nudge_enabled", True))
+        _nts = str(basic.get("nudge_text_style", "onebot") or "onebot").strip().lower()
+        self.nudge_text_style = _nts if _nts in ("onebot", "platform") else "onebot"
+        self.nudge_onebot_raw = bool(basic.get("nudge_onebot_raw", True))
+        self.nudge_bot_sender_ignore = bool(basic.get("nudge_bot_sender_ignore", True))
+        self.nudge_prefer_real_action = bool(basic.get("nudge_prefer_real_action", True))
+        _nom = str(basic.get("nudge_others_mode", "env") or "env").strip().lower()
+        self.nudge_others_mode = _nom if _nom in ("env", "context", "notice", "ignore") else "env"
+        try:
+            self.nudge_env_fresh_seconds = max(10.0, float(basic.get("nudge_env_fresh_seconds", 300) or 300))
+        except (TypeError, ValueError):
+            self.nudge_env_fresh_seconds = 300.0
+        try:
+            self.nudge_env_max_chars = max(80, int(basic.get("nudge_env_max_chars", 800) or 800))
+        except (TypeError, ValueError):
+            self.nudge_env_max_chars = 800
+        try:
+            self.nudge_env_max_events = max(1, int(basic.get("nudge_env_max_events", 20) or 20))
+        except (TypeError, ValueError):
+            self.nudge_env_max_events = 20
+        self.lifecycle_notice_enabled = bool(basic.get("lifecycle_notice_enabled", True))
+        _aam = str(basic.get("at_all_markup", "auto") or "auto").strip().lower()
+        self.at_all_markup = _aam if _aam in ("auto", "off") else "auto"
+        self.card_enabled = bool(basic.get("card_enabled", True))
+        self.suggest_enabled = bool(basic.get("suggest_enabled", False))
+        self.share_link_enabled = bool(basic.get("share_link_enabled", True))
+        self.wakeup_enabled = bool(basic.get("wakeup_enabled", False))
+        self.mute_aware_enabled = bool(basic.get("mute_aware_enabled", True))
+        try:
+            self.mute_unknown_ttl_seconds = max(5.0, min(
+                float(basic.get("mute_unknown_ttl_seconds", 60) or 60), 300.0))
+        except (TypeError, ValueError):
+            self.mute_unknown_ttl_seconds = 60.0
+        self.reply_window_align = bool(basic.get("reply_window_align", True))
+
         proactive = cfg.get("section_proactive", {}) or {}
         self.proactive_enabled = bool(proactive.get("proactive_enabled", True))
         try:
@@ -752,6 +832,17 @@ class QQOfficialGroupBridge(BasePlugin):
 
         self.dedup = MessageDedup(ttl=self.dedup_ttl)
         self.identities = IdentityStore(path=_identity_path() if self.remember_nicknames else None)
+        # 素材管理（qqbot-media，90 天复用）：缓存按内容 md5 落盘
+        try:
+            import md_media as _mdm
+
+            _mdm.set_material_enabled(bool(self.markdown_enabled))
+            _mp = _identity_path()
+            if _mp:
+                _mdm.set_material_cache_path(
+                    _mp.replace("identities.json", "material_cache.json"))
+        except Exception:
+            pass
         # ★ 2026-10-13：清掉历史污染（例如 `system → 未知用户(system)`）——
         #   判据很保守：**名字等于我们自己的占位** 或 **uid 是哨兵** ⇒ 删；
         #   真人真名一律不动。
@@ -783,6 +874,7 @@ class QQOfficialGroupBridge(BasePlugin):
         #: 官方「获取群成员信息」接口不可用（11253/内邀）——只提示一次，之后不再重试
         self._member_api_denied = False
         self._member_api_logged = False
+        self._user_api_denied = False
         self._stale_warned = False
         #: 学到的昵称只打前几条日志（避免刷屏）
         self._peer_learn_logged: set = set()
@@ -791,6 +883,13 @@ class QQOfficialGroupBridge(BasePlugin):
         try:
             if self.ctx is not None:
                 setattr(self.ctx, "_bridge_identities", self.identities)
+                setattr(self.ctx, "_bridge_plugin", self)
+                setattr(self.ctx, "_bridge_avatar_cfg", {
+                    "enabled": bool(self.user_avatar_describe),
+                    "ttl": int(self.avatar_desc_cache_seconds),
+                    "timeout": int(self.avatar_desc_timeout),
+                    "prompt": str(self.avatar_desc_prompt or ""),
+                })
         except Exception:
             pass
 
@@ -804,8 +903,8 @@ class QQOfficialGroupBridge(BasePlugin):
         self._media_guards: dict = {}
         #: 声明过 sticker 支持的宿主对象（还原时要用）
         self._sticker_holders: dict = {}
-        #: 群名补拉的串行任务（避免一次排队太多撞接口限流）
-        self._group_prefetch_task = None
+        #: 群名补拉日志的节流时间（默认 1 分钟 TTL 后每分钟都会补拉，别刷屏）
+        self._group_prefetch_log_at = 0.0
         #: ★ 本实例发起的「请重连」任务 —— terminate 时必须全部取消，
         #   否则每次重载都漏一个在跑（会让连接反复重连 ⇒ 消息重复）。
         self._reconnect_tasks: list = []
@@ -864,8 +963,12 @@ class QQOfficialGroupBridge(BasePlugin):
         #: 世代档案：适配器名 -> CoreProfile
         self.profiles: dict = {}
         #: 群名缓存（白名单接口，失败自动降级）
+        _gn_ttl = max(0.0, self.group_name_ttl_minutes * 60.0)      # 默认 1 分钟
         self.group_names = GroupInfoCache(
-            path=_group_names_path() if self.group_name_enabled else None
+            path=_group_names_path() if self.group_name_enabled else None,
+            ttl=_gn_ttl,
+            # 失败重试与 TTL 解耦：最短 6 小时（避免 11253 时每分钟撞一次接口）
+            fail_retry=max(_gn_ttl, 6 * 3600.0),
         )
         #: 私聊流式消息管理器（官方能力；关掉后行为与从前完全一致）
         self.c2c_stream = C2CStreamManager(
@@ -877,6 +980,33 @@ class QQOfficialGroupBridge(BasePlugin):
         self.api_send = ApiSendPatcher(self, logger)
         #: 3.0 增量增强（群名 + 引用唤醒补丁）
         self.v3 = V3Enhancer(self, logger)
+        #: 群友互戳「群动态」收集器（不唤醒、非持久注入）
+        self.nudge_env = NudgeEnvStore(
+            fresh_seconds=self.nudge_env_fresh_seconds,
+            max_events=self.nudge_env_max_events,
+            max_chars=self.nudge_env_max_chars,
+        )
+        #: 禁言状态（发送失败驱动 + 短 TTL，绝不陈旧）
+        self.mute = MuteStateStore(unknown_ttl=self.mute_unknown_ttl_seconds)
+        #: (adapter_name, group_id) -> (role, ts)（reply 窗口 50 次判定用）
+        self._group_roles: dict = {}
+        #: 私聊最近一次入站时间（互动召回窗口判定用）
+        self._dm_last_in: dict = {}
+        #: 名字刷新时间戳：(adapter, uid) -> monotonic（防按钮连点刷接口）
+        self._name_refresh_at: dict = {}
+        #: 最近一次成员详情接口返回的角色（group_id, member_id, role）
+        self._last_member_role = None
+        #: 互动召回已用周期：(target, bucket) -> ts
+        self._wakeup_used: dict = {}
+        #: 用户主动消息开关缓存：openid -> bool（C2C_MSG_RECEIVE/REJECT 事件）
+        self._user_proactive: dict = {}
+        #: 生命周期事件解析器已装标记（class 级只装一次）
+        self._lifecycle_parsers_installed: set = set()
+        try:
+            if self.ctx is not None:
+                setattr(self.ctx, "_bridge_remember_role", self.remember_group_role)
+        except Exception:
+            pass
         #: 互动回调
         self.interactions = InteractionBridge(self, logger)
         #: 已安装 api 补丁的适配器名
@@ -1047,6 +1177,39 @@ class QQOfficialGroupBridge(BasePlugin):
     # ------------------------------------------------------------------ #
     # 按钮点击者真名：官方成员详情接口（白名单）
     # ------------------------------------------------------------------ #
+    async def _fetch_user_name(self, client, openid: str, timeout: float = 1.5):
+        """用官方「获取用户基本信息」接口查昵称（10 QPS；不需要群、不需要内邀）。"""
+        if not openid or client is None:
+            return None
+        if not self.user_info_lookup or getattr(self, "_user_api_denied", False):
+            return None
+        try:
+            api = getattr(client, "api", None)
+            http = getattr(api, "_http", None)
+            if http is None:
+                return None
+            from botpy.http import Route
+            route = Route("GET", "/v2/users/{user_openid}/info",
+                          user_openid=str(openid))
+            data = await asyncio.wait_for(http.request(route), timeout=timeout)
+        except Exception as exc:
+            _detail = str(exc)[:200]
+            if "11253" in _detail or "无接口访问权限" in _detail:
+                self._user_api_denied = True
+                if not getattr(self, "_user_api_denied_logged", False):
+                    self._user_api_denied_logged = True
+                    logger.info("[QQBOT-BRIDGE] 用户资料接口对当前机器人不可用（11253）"
+                                "—— 已停止自动补名查询，回退通讯录")
+            else:
+                logger.debug("[QQBOT-BRIDGE] 用户资料查询失败（忽略）: %s", _detail)
+            return None
+        if not isinstance(data, dict):
+            return None
+        name = data.get("username")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return None
+
     async def _fetch_member_name(self, client, group_id: str, member_id: str,
                                  timeout: float = 0.8):
         """查一位群成员的真名。成功返回昵称，失败/无权限返回 None。
@@ -1091,18 +1254,20 @@ class QQOfficialGroupBridge(BasePlugin):
         name = data.get("username") or data.get("nickname")
         role = data.get("member_role")
         if role and str(role) in ("owner", "admin", "member"):
-            self.pending_roles_click = getattr(self, "pending_roles_click", {})
+            self._last_member_role = (str(group_id), str(member_id), str(role))
         return str(name).strip() if isinstance(name, str) and name.strip() else None
 
     async def learn_peer_names(self, client, *, is_group: bool, target_id: str,
                                sender_id: str, timeout: float = 0.8) -> None:
         """按钮点击等**合成事件**之前：尽力把"这人是谁、这是哪个群"补全。
 
-        * 群名：交给既有的 `group_names.schedule_fetch`（官方 30 QPM，已做限速）；
+        * 群名：交给既有的 `group_names.schedule_fetch`（官方 30 QPS，已做限速）；
         * 人名：通讯录里没有才去查官方成员详情接口（内邀能力，失败即降级）。
 
         全程 best-effort：任何异常都不影响事件发布（占位兜底）。
         """
+        if client is None:
+            return
         try:
             adapter = None
             adapter_name = ""
@@ -1120,18 +1285,61 @@ class QQOfficialGroupBridge(BasePlugin):
             if adapter is None:
                 return
             _kname = str(getattr(getattr(adapter, "info", None), "name", "") or adapter_name)
-            if is_group and target_id and not self.group_names.lookup(adapter_name, str(target_id)):
-                self.group_names.schedule_fetch(adapter, adapter_name, str(target_id),
-                                                client, logger)
-            if not sender_id or not is_group:
+            if is_group and target_id:
+                _gid = str(target_id)
+                if (not self.group_names.lookup(adapter_name, _gid)
+                        or self.group_names.is_stale(adapter_name, _gid)):
+                    self.group_names.schedule_fetch(adapter, adapter_name, _gid,
+                                                    client, logger)
+            if not sender_id or self._is_non_user_uid(sender_id):
                 return
-            if self.identities.remember(_kname, "gm", str(sender_id), None):
-                return                       # 通讯录里已有真名 ⇒ 不必查
-            name = await self._fetch_member_name(client, str(target_id), str(sender_id),
-                                                 timeout=timeout)
+            uid = str(sender_id)
+            scope = "gm" if is_group else "dm"
+            existing = self.identities.remember(_kname, scope, uid, None)
+            # ★ 已知名字也要"保鲜"：按 name_refresh_seconds 节流，去官方用户资料接口
+            #   刷一次（每次点击/成员事件都刷最新昵称；0 = 每次都刷）。
+            now = time.monotonic()
+            key = (_kname, uid)
+            last = float(self._name_refresh_at.get(key, 0.0) or 0.0)
+            throttle = float(getattr(self, "name_refresh_seconds", 60.0) or 0.0)
+            if existing and throttle > 0 and (now - last) < throttle:
+                return
+            try:
+                self._name_refresh_at[key] = now
+                while len(self._name_refresh_at) > 2048:
+                    self._name_refresh_at.pop(next(iter(self._name_refresh_at)))
+            except Exception:
+                pass
+            # ① 官方「获取用户基本信息」接口（10 QPS，不需要群/内邀；始终是最新昵称）
+            name = await self._fetch_user_name(client, uid, timeout=timeout)
+            src = "用户资料接口"
+            if not name and not existing and is_group:
+                # ② 内邀的群成员详情接口（有权限才通）
+                self._last_member_role = None
+                name = await self._fetch_member_name(client, str(target_id), uid,
+                                                     timeout=timeout)
+                src = "成员详情接口"
+                try:
+                    if self._last_member_role:
+                        _g, _m, _role = self._last_member_role
+                        if _m == uid:
+                            self.identities.remember_role(
+                                _kname, uid, _role, str(target_id))
+                except Exception:
+                    pass
             if name:
-                self.identities.remember(_kname, "gm", str(sender_id), name)
-                logger.info("[QQBOT-BRIDGE] 按钮点击者真名已查到：%s（官方成员详情接口）", name)
+                self.identities.remember(_kname, scope, uid, name)
+                if name != existing:
+                    # 日志卫生：改名/更新总记；首次查到的新人最多记 5 条（群成员批量进群不刷屏）
+                    _log_it = existing is not None
+                    if not _log_it and uid not in self._peer_learn_logged \
+                            and len(self._peer_learn_logged) < 5:
+                        self._peer_learn_logged.add(uid)
+                        _log_it = True
+                    if _log_it:
+                        logger.info("[QQBOT-BRIDGE] 真名已查到/更新：%s（%s）", name, src)
+                    else:
+                        logger.debug("[QQBOT-BRIDGE] 真名已查到：%s（%s）", name, src)
         except Exception as exc:              # noqa: BLE001
             logger.debug("[QQBOT-BRIDGE] learn_peer_names 异常（忽略）: %s", exc)
 
@@ -1320,7 +1528,7 @@ class QQOfficialGroupBridge(BasePlugin):
             session = getattr(event, "session", None)
             scope = "gm" if str(getattr(session, "session_type", "")) == "gm" else "dm"
             learned = []
-            if uid and name and not self._is_self_uid(uid):
+            if uid and name and name != uid and not self._is_self_uid(uid):
                 # ★ 稳态早退：通讯录里已经是这个名字 ⇒ 不写、不 dirty、不打日志
                 #   （这条钩子**每条 IM 消息**都会跑，必须极廉价）
                 _known = self.identities.remember(adapter_name, scope, uid, None)
@@ -1330,7 +1538,8 @@ class QQOfficialGroupBridge(BasePlugin):
             # 消息里 @ 到的人：pid → name（核心给的显示名）
             for ele in (getattr(msg, "chain", None) or []):
                 pid = str(getattr(ele, "pid", "") or getattr(ele, "user_id", "") or "")
-                nm = str(getattr(ele, "name", "") or "")
+                # 核心 At 元素的昵称字段是 nickname（旧代码只读 name ⇒ 永远学不到）
+                nm = str(getattr(ele, "nickname", "") or getattr(ele, "name", "") or "")
                 if pid and nm and not self._is_self_uid(pid):
                     self.identities.remember(adapter_name, "gm", pid, nm)
             # ★ 每个 uid 只打一次（原来"前 5 个之前每条消息都打"⇒ 刷屏 + ~100µs I/O）
@@ -1484,6 +1693,7 @@ class QQOfficialGroupBridge(BasePlugin):
                         target_id=str(item["sid"]), sender_id="system",
                         is_group=bool(item.get("is_group", True)),
                         text=str(item["text"]),
+                        adapter=adapter, adapter_name=aname or str(name),
                     ) or ok
                     if ok:
                         break
@@ -1578,7 +1788,7 @@ class QQOfficialGroupBridge(BasePlugin):
         #   名字永远停在 openid，直到重启/重载（用户实测的疑问）。
         #   现在：每轮巡检（15s）
         #     ① 调 `_prefetch_group_names`（它自带**分批 + 串行 + 失败不再重试**，
-        #        官方群名接口限 30 QPM，安全）；
+        #        官方群名接口限 30 QPS，安全）；
         #     ② 只要期间**学到过新名字**（缓存里的脏标记）⇒ 立刻重跑一次
         #        "会话标题回填"，让 WebUI 会话列表及时变成中文；
         #        仍然只改"标题还是 openid"的会话，用户改过名的一律不碰。
@@ -1586,6 +1796,26 @@ class QQOfficialGroupBridge(BasePlugin):
             _names_changed = self.group_names.consume_title_dirty()
         except Exception:
             _names_changed = False
+        # ★ 改名同步：群改名 / 用户改名 ⇒ 会话标题若还等于旧名（我们自动写过的）就跟着改
+        try:
+            _gre = self.group_names.consume_renames()
+            _ire = self.identities.consume_renames()
+        except Exception:
+            _gre, _ire = [], []
+        if _gre or _ire:
+            try:
+                _mgr = getattr(self.ctx, "session_mgr", None)
+                if _mgr is not None:
+                    _t = asyncio.get_running_loop().create_task(
+                        self._sync_renamed_titles(_gre, _ire, _mgr))
+                    try:
+                        self._backfill_tasks.append(_t)
+                        while len(self._backfill_tasks) > 50:
+                            self._backfill_tasks.pop(0)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.debug("[QQBOT-BRIDGE] 改名同步会话标题调度失败（忽略）: %s", exc)
         for name, adapter in adapters:
             try:
                 self._prefetch_group_names(
@@ -1658,6 +1888,10 @@ class QQOfficialGroupBridge(BasePlugin):
             for event_name in _ALL_EVENTS:
                 if restore_class_parser(cls, event_name):
                     changed.append("parse_" + event_name)
+            for event_name in LIFECYCLE_NEEDS_PARSER:
+                if restore_class_parser(cls, event_name):
+                    changed.append("parse_" + event_name)
+            self._lifecycle_parsers_installed.clear()
         for name, adapter in self._find_adapters():
             try:
                 client = adapter.get_client()
@@ -1670,6 +1904,8 @@ class QQOfficialGroupBridge(BasePlugin):
                         changed.append(f"{name}.{attr}")
                 if state is not None:
                     for event_name in _ALL_EVENTS:
+                        drop_live_parser(state, event_name)
+                    for event_name in LIFECYCLE_NEEDS_PARSER:
                         drop_live_parser(state, event_name)
             original = self._patched_sends.pop(name, None)
             if original is not None:
@@ -1730,6 +1966,9 @@ class QQOfficialGroupBridge(BasePlugin):
             for _event in MEMBER_EVENTS:
                 if detach_client_handler(client, "on_" + _event):
                     changed.append(f"{name}.on_{_event}")
+            for _event in LIFECYCLE_EVENTS:
+                if detach_client_handler(client, "on_" + _event):
+                    changed.append(f"{name}.on_{_event}")
             # 3.0 增量
             if self.v3.restore(name):
                 changed.append(f"{name}.v3")
@@ -1769,12 +2008,63 @@ class QQOfficialGroupBridge(BasePlugin):
         name = str(getattr(getattr(event, "adapter", None), "name", "") or "")
         return name in self.profiles and isinstance(self.profiles.get(name), CoreProfile)
 
+    def _inject_state_prompts(self, event, request) -> None:
+        """禁言提示 + 群友互戳「群动态」：非持久、只进 user_prompt（不碰 system）。
+
+        * ``persist=False``：不进历史、不污染后续回合与缓存；
+        * 只插到 ``req.user_prompt``（核心会把它放在 system+历史之后）⇒
+          system prompt 与历史前缀逐字节不变，**命中缓存不受影响**；
+        * 禁言提示只在"当前确实仍处于禁言"时注入（现算到期，绝不陈旧）；
+        * 每回合各最多一条；异常静默。
+        """
+        try:
+            from core.prompt_manager import Prompt
+        except Exception:
+            return
+        session = getattr(event, "session", None)
+        if session is None:
+            return
+        sid = str(getattr(session, "sid", "") or "")
+        is_group = str(getattr(session, "session_type", "") or "") == "gm"
+        adapter_name = str(getattr(getattr(event, "adapter", None), "name", "") or "")
+        peer = str(getattr(session, "peer_id", "")
+                   or getattr(session, "session_id", "") or "")
+
+        def _insert(text: str, name: str) -> None:
+            if not text:
+                return
+            try:
+                for p in request.user_prompt:
+                    if getattr(p, "name", None) == name:
+                        return
+                request.user_prompt.insert(
+                    0, Prompt(text, name=name, persist=False, render_template=False))
+            except Exception:
+                pass
+
+        if self.mute_aware_enabled and is_group and peer:
+            try:
+                _insert(self.mute.prompt_text(adapter_name, peer), "qqbot_mute_notice")
+            except Exception:
+                pass
+        if is_group and sid:
+            try:
+                _insert(self.nudge_env.render(sid), "qqbot_social_env")
+            except Exception:
+                pass
+
     def inject_tools_and_tags(self, event, request, tag_set) -> None:
         """ON_LLM_REQUEST 钩子体（两版实参一致：event, request, tag_set）。"""
         if not self.enabled or request is None or tag_set is None:
             return
         if not self._is_qq_official_event(event):
             return
+
+        # ---- 禁言提示 / 群友互戳「群动态」（非持久提示；只注入 user_prompt）----
+        try:
+            self._inject_state_prompts(event, request)
+        except Exception as exc:
+            logger.debug("[QQBOT-BRIDGE] 注入状态提示失败（忽略）: %s", exc)
 
         # ---- L1 工具（跨世代通用：Route 直发，不依赖任何补丁）----
         #   分层：不需要权限的始终按开关注入；需要管理员权限的还受总闸约束。
@@ -1788,6 +2078,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     "member_query_enabled": self.member_query_enabled,
                     "receive_files": self.receive_files,
                     "bot_state_enabled": True,
+                    "user_info_enabled": self.user_info_enabled,
+                    "group_announce_enabled": self.group_announce_enabled,
+                    "share_link_enabled": self.share_link_enabled,
                     # 需要管理员（再受总闸约束）
                     "admin_tools_enabled": self.admin_tools_enabled,
                     "mute_enabled": self.admin_mute,
@@ -1831,9 +2124,13 @@ class QQOfficialGroupBridge(BasePlugin):
             logger.debug("[QQBOT-BRIDGE] 注入 L1 工具失败: %s", exc)
 
         # ---- markdown / keyboard 标签（description 会进 format 提示词）----
+        _md_desc = MARKDOWN_TAG_DESCRIPTION
+        if self.suggest_enabled:
+            _md_desc = _md_desc + " " + SUGGEST_HINT
         for cls, desc, wanted in (
-            (MarkdownTag, MARKDOWN_TAG_DESCRIPTION, self.markdown_enabled),
+            (MarkdownTag, _md_desc, self.markdown_enabled),
             (KeyboardTag, KEYBOARD_TAG_DESCRIPTION, self.keyboard_enabled),
+            (CardTag, CARD_TAG_DESCRIPTION, self.card_enabled),
         ):
             if not wanted:
                 continue
@@ -2017,7 +2314,20 @@ class QQOfficialGroupBridge(BasePlugin):
 
     def remember_sent_ref(self, adapter, target_id: str, sent_id: str,
                           ref_idx: str, is_group: bool) -> None:
-        """记录机器人自己发出消息的 REFIDX（以后才能引用它）。"""
+        """记录机器人自己发出消息的 REFIDX（以后才能引用它），并登记"自己发的"消息 id。"""
+        # ★ 先登记 sent id（即使没有 ref_idx 也要记 —— 撤回他人消息的门禁用）
+        try:
+            table = getattr(adapter, "_qqbot_bridge_sent_ids", None)
+            if not isinstance(table, dict):
+                table = OrderedDict()
+                adapter._qqbot_bridge_sent_ids = table
+            table[(bool(is_group), str(target_id), str(sent_id))] = True
+            while len(table) > 1024:
+                table.popitem(last=False)
+        except Exception:
+            pass
+        if not str(ref_idx or "").strip():
+            return
         try:
             display = adapter._display_message_id(str(sent_id))
         except Exception:
@@ -2054,9 +2364,107 @@ class QQOfficialGroupBridge(BasePlugin):
     #: OneBot 适配器用 `"None"`。我们跟它们一致，用非空占位即可。
     SYNTHETIC_MESSAGE_ID = "system"
 
+    # ------------------------------------------------------------------ #
+    # 群内角色缓存 / 禁言 / 互动召回
+    # ------------------------------------------------------------------ #
+    def remember_group_role(self, adapter_name: str, group_id: str, role: str) -> None:
+        """记住机器人在某群的角色（bot_state / 成员事件用；5 分钟有效）。"""
+        try:
+            if not group_id or not role:
+                return
+            self._group_roles[(str(adapter_name or ""), str(group_id))] = (
+                str(role), time.time())
+            while len(self._group_roles) > 512:
+                self._group_roles.pop(next(iter(self._group_roles)))
+        except Exception:
+            pass
+
+    def group_role_for(self, adapter_name: str, group_id: str) -> str:
+        try:
+            item = self._group_roles.get((str(adapter_name or ""), str(group_id)))
+            if not item:
+                return ""
+            role, ts = item
+            if time.time() - ts > 300:
+                self._group_roles.pop((str(adapter_name or ""), str(group_id)), None)
+                return ""
+            return str(role)
+        except Exception:
+            return ""
+
+    def _note_send_result(self, adapter, target_id: str, is_group: bool, result) -> None:
+        """发送结果 → 更新禁言状态（成功清状态；40054002/850018 记禁言）。"""
+        try:
+            if not is_group or not target_id:
+                return
+            name = str(getattr(getattr(adapter, "info", None), "name", "") or "")
+            ok = bool(getattr(result, "ok", True))
+            if ok:
+                self.mute.note_success(name, target_id)
+                return
+            err = str(getattr(result, "err", "") or "")
+            if is_mute_error(err):
+                self.mute.note_failure(name, target_id)
+                if not getattr(self, "_mute_fail_logged", False):
+                    self._mute_fail_logged = True
+                    logger.warning(
+                        "[QQBOT-BRIDGE] 检测到机器人被禁言（%s）—— 已记录状态；"
+                        "下一次 LLM 请求会以非持久提示告诉模型（不额外发消息、不唤醒）",
+                        err[:80])
+        except Exception:
+            pass
+
+    def _note_inbound_dm(self, target_id: str) -> None:
+        """记录私聊最近一次入站时间（互动召回窗口判定用）。"""
+        try:
+            if target_id:
+                self._dm_last_in[str(target_id)] = time.time()
+                while len(self._dm_last_in) > 1024:
+                    self._dm_last_in.pop(next(iter(self._dm_last_in)))
+        except Exception:
+            pass
+
+    def _wakeup_bucket(self, target_id: str) -> str:
+        """互动召回 4 个周期：当天 / 1-3 天 / 3-7 天 / 7-30 天。"""
+        try:
+            last = self._dm_last_in.get(str(target_id))
+            if not last:
+                return ""
+            age = time.time() - last
+            if age < 0 or age > 30 * 86400:
+                return ""
+            if age < 86400:
+                return "d0"
+            if age < 3 * 86400:
+                return "d1_3"
+            if age < 7 * 86400:
+                return "d3_7"
+            return "d7_30"
+        except Exception:
+            return ""
+
+    def _wakeup_eligible(self, target_id: str) -> bool:
+        if not self.wakeup_enabled:
+            return False
+        bucket = self._wakeup_bucket(target_id)
+        if not bucket:
+            return False
+        return (str(target_id), bucket) not in self._wakeup_used
+
+    def _mark_wakeup_used(self, target_id: str) -> None:
+        try:
+            bucket = self._wakeup_bucket(target_id)
+            if bucket:
+                self._wakeup_used[(str(target_id), bucket)] = time.time()
+                while len(self._wakeup_used) > 2048:
+                    self._wakeup_used.pop(next(iter(self._wakeup_used)))
+        except Exception:
+            pass
+
     def publish_synthetic_event(self, *, target_id: str, sender_id: str, is_group: bool,
                                 text: str, is_notice: bool = True,
-                                target_holder: dict = None) -> bool:
+                                target_holder: dict = None, adapter=None,
+                                adapter_name: str = "", wake: bool = True) -> bool:
         """把非消息类事件（按钮点击 / 成员进出）转成一条标准 Kira 事件。
 
         `is_notice=True` 与核心 `PluginContext.publish_notice` 同语义；内置 kira-ai
@@ -2071,7 +2479,21 @@ class QQOfficialGroupBridge(BasePlugin):
             return False
 
         holders = self.profiles.get("__inst__", {})
-        for adapter_name, adapter in self._find_adapters():
+        candidates = self._find_adapters()
+        if adapter is not None:
+            _an = str(adapter_name or getattr(getattr(adapter, "info", None), "name", "")
+                      or "")
+            candidates = [(_an, adapter)]
+        elif adapter_name:
+            _want = str(adapter_name)
+            picked = [
+                (n, a) for n, a in candidates
+                if str(n) == _want
+                or str(getattr(getattr(a, "info", None), "name", "") or "") == _want
+            ]
+            if picked:
+                candidates = picked
+        for adapter_name, adapter in candidates:
             adapter = (target_holder or {}).get("adapter") or holders.get(adapter_name) or adapter
             profile = self.profiles.get(adapter_name)
             if not isinstance(profile, CoreProfile):
@@ -2169,7 +2591,7 @@ class QQOfficialGroupBridge(BasePlugin):
                             group_name=_gname or str(target_id),
                         ) if is_group else None,
                         sender=User(user_id=str(sender_id), nickname=_nick),
-                        is_mentioned=True,
+                        is_mentioned=bool(wake),
                         is_notice=is_notice,
                         # ★ 非空占位：空串会被渲染成 `[message_id: ]`，
                         #   模型照抄成 `<msg message_id="">` 并带进历史。
@@ -2355,6 +2777,34 @@ class QQOfficialGroupBridge(BasePlugin):
                 )
             return
 
+        # ---- 生命周期 / 权限 / 范围事件（1<<25，两代通用，无需额外订阅位）----
+        #   botpy 对其中 5 个事件没有解析器（会被 _parser unknown event 丢弃）⇒
+        #   类级 + 运行态双保险补上；其余 6 个 botpy 已有解析器，直接挂 handler。
+        if self.lifecycle_notice_enabled:
+            try:
+                cls = self._connection_state_cls()
+                for event_name in LIFECYCLE_NEEDS_PARSER:
+                    if cls is not None and event_name not in self._lifecycle_parsers_installed:
+                        try:
+                            res = install_class_parser(cls, event_name, force=False)
+                            if res in ("patched", "already"):
+                                self._lifecycle_parsers_installed.add(event_name)
+                        except Exception:
+                            pass
+                    if state is not None:
+                        try:
+                            inject_live_parser(state, event_name, force=False)
+                        except Exception:
+                            pass
+                for event_name in LIFECYCLE_EVENTS:
+                    attach_client_handler(
+                        client, "on_" + event_name,
+                        self._make_lifecycle_handler(adapter, name, event_name),
+                        allow_shadow=False, owner=self,
+                    )
+            except Exception as exc:
+                logger.debug("[QQBOT-BRIDGE] 挂载生命周期事件失败（忽略）: %s", exc)
+
         if profile.is_v3:
             # 3.0：核心已自带全量群消息/昵称/@/引用/去重 —— 桥接**绝不接管、绝不造事件**
             self.v3.install(adapter, name, profile)
@@ -2461,14 +2911,121 @@ class QQOfficialGroupBridge(BasePlugin):
 
         return _handler
 
+
+    def _handle_nudge_v2(self, adapter, name: str, body: dict, is_group: bool) -> bool:
+        """2.x 路径：处理一条 message_type=104（戳一戳）。返回是否已处理。"""
+        key = dedup_key(body, is_group)
+        rich_notes: list = []
+        ident = self._self_identity(adapter, name)
+        try:
+            self_ids = collect_self_ids(adapter.get_client())
+        except Exception:
+            self_ids = []
+        info = parse_nudge(body, is_group, self_ids)
+        if info is None:
+            return
+        if info.get("bot_sender") and self.nudge_bot_sender_ignore:
+            return
+        # 去重（nudge 同 kind：AT/全量双副本只保留一条）
+        if key:
+            verdict = self.dedup.classify(key, "nudge")
+            if verdict != "new":
+                return
+        if not info.get("to_self"):
+            if self.nudge_others_mode in ("env", "ignore"):
+                if self.nudge_others_mode == "env" and is_group:
+                    try:
+                        gid = str(body.get("group_openid") or "")
+                        sid = f"{name}:gm:{gid}" if gid else ""
+                        if sid and self.nudge_env.add(sid, info):
+                            if not getattr(self, "_nudge_env_logged", False):
+                                self._nudge_env_logged = True
+                                logger.info(
+                                    "[QQBOT-BRIDGE] 收到群友互戳（to 非自己）：已收集进"
+                                    "「群动态」摘要（不唤醒；下次进 LLM 时非持久注入）")
+                    except Exception:
+                        pass
+                return
+        # 缺 author 时用 nudge.from 兜底
+        if not isinstance(body.get("author"), dict):
+            _src = (body.get("nudge") or {}).get("from") if isinstance(body.get("nudge"), dict) else None
+            if isinstance(_src, dict):
+                body = dict(body)
+                body["author"] = _src
+        group_name = None
+        if is_group:
+            try:
+                group_name = self._fill_group_name_v2(adapter, name, body)
+            except Exception:
+                group_name = None
+        try:
+            event, reason = build_event(
+                adapter, body, Group=Group, User=User,
+                KiraIMMessage=KiraIMMessage, KiraMessageEvent=KiraMessageEvent,
+                kind="nudge", is_group=is_group, force_mention=False,
+                mention_mode="never", self_ids=self_ids, dedup=None,
+                identities=self.identities if self.remember_nicknames else None,
+                self_identity=ident, resolve_at=self.resolve_at,
+                learn_self=self.learn_self_openid, reply_to_self_wakes=False,
+                enhance_rich=False, notes=rich_notes,
+                At=At, Text=Text, group_name=group_name,
+            )
+        except Exception as exc:
+            logger.warning("[QQBOT-BRIDGE] 构造戳一戳事件失败: %s: %s",
+                           type(exc).__name__, exc)
+            return
+        if event is None:
+            return
+        try:
+            if self.remember_nicknames and info.get("actor_id") and info.get("actor_name"):
+                self.identities.remember(
+                    name, "gm" if is_group else "dm",
+                    str(info["actor_id"]), str(info["actor_name"]))
+        except Exception:
+            pass
+        try:
+            res = apply_nudge_event(
+                event, info,
+                onebot_raw=self.nudge_onebot_raw,
+                text_style=self.nudge_text_style,
+                prefer_real_action=self.nudge_prefer_real_action,
+                others_mode=self.nudge_others_mode,
+                ignore_bots=self.nudge_bot_sender_ignore,
+                name_lookup=getattr(self.identities, "lookup_any", None),
+                Text=Text,
+                event_name=("group_message_create" if is_group else "c2c_message_create"),
+                self_id=str(getattr(adapter, "app_id", "") or ""),
+            )
+        except Exception as exc:
+            logger.debug("[QQBOT-BRIDGE] 戳一戳转换失败（忽略）: %s", exc)
+            res = ""
+        if res == RESULT_DROP:
+            return
+        self._handled += 1
+        try:
+            adapter.publish(event)
+        except Exception as exc:
+            logger.warning("[QQBOT-BRIDGE] 发布戳一戳事件失败: %s", exc)
+        return True
+
     async def _on_event(self, adapter, name: str, payload, kind: str, is_group: bool):
         if not self.enabled:
             return
         body = normalize_body(payload) or {}
+        if not is_group:
+            _au = body.get("author") if isinstance(body.get("author"), dict) else {}
+            self._note_inbound_dm(str(_au.get("user_openid") or _au.get("id") or ""))
         raw_content = body.get("content")
         rich_notes: list = []
         ident = self._self_identity(adapter, name)
         key = dedup_key(body, is_group)
+
+        if self.nudge_enabled and str(body.get("message_type", "")).strip() == "104":
+            try:
+                self._handle_nudge_v2(adapter, name, body, is_group)
+            except Exception as exc:
+                logger.warning("[QQBOT-BRIDGE] 处理戳一戳失败（%s）: %s", type(exc).__name__, exc)
+            return
 
         # 官方文档：全量模式下「群里的每一条消息（不限于@机器人）」都走
         # GROUP_MESSAGE_CREATE；@ 消息在开启全量后不再单独走 AT 事件
@@ -2796,15 +3353,21 @@ class QQOfficialGroupBridge(BasePlugin):
             bridge = self
                         # 把 chain 里的 <markdown>/<keyboard> 提取出来（同步、零 I/O）
             async def wrapped(target_id, chain, _orig=current, _is_group=is_group, _name=name):
-                md_text = kb = ref = None
+                md_text = kb = card = suggest = ref = None
                 try:
-                    if bridge.markdown_enabled or bridge.keyboard_enabled:
-                        found_md, found_kb, changed = split_markdown_and_keyboard(chain)
+                    if (bridge.markdown_enabled or bridge.keyboard_enabled
+                            or bridge.card_enabled or bridge.suggest_enabled):
+                        found_md, found_kb, found_card, found_sug, changed = \
+                            split_outgoing_markers(chain)
                         if changed:
                             if bridge.markdown_enabled:
                                 md_text = found_md
                             if bridge.keyboard_enabled:
                                 kb = found_kb
+                            if bridge.card_enabled:
+                                card = found_card
+                            if bridge.suggest_enabled:
+                                suggest = found_sug
                 except Exception as exc:
                     logger.debug("[QQBOT-BRIDGE] 提取 markdown/keyboard 失败: %s", exc)
                 if bridge.quote_reply:
@@ -2815,6 +3378,8 @@ class QQOfficialGroupBridge(BasePlugin):
 
                 md_token = PENDING_MD.set(md_text)
                 kb_token = PENDING_KB.set(kb)
+                card_token = PENDING_CARD.set(card)
+                sug_token = PENDING_SUGGEST.set(suggest)
                 _spec_token = PENDING_KB_SPEC.set(_kb_spec_of(chain))
                 ref_token = QUOTE_REF.set(ref)
                 # ★ 核心的 media_elements 白名单只有 (File, Image)，漏掉
@@ -2829,6 +3394,8 @@ class QQOfficialGroupBridge(BasePlugin):
                     try:
                         PENDING_MD.reset(md_token)
                         PENDING_KB.reset(kb_token)
+                        PENDING_CARD.reset(card_token)
+                        PENDING_SUGGEST.reset(sug_token)
                         PENDING_KB_SPEC.reset(_spec_token)
                         QUOTE_REF.reset(ref_token)
                     except Exception:
@@ -3247,18 +3814,23 @@ class QQOfficialGroupBridge(BasePlugin):
                 candidates.update(str(k) for k in ids.keys() if k)
         if not candidates:
             return
-        # ★ 节流（官方群名接口限 30 QPM）：
+        # ★ 节流（官方群名接口限 30 QPS）：
         #   ① 单轮只排队 `_PREFETCH_BATCH` 个（其余交给后续巡检，15s 一轮）；
         #   ② 用一个**跨调用共享的**信号量把实际请求串起来 + 每个之间留间隔，
         #      避免「刚装插件时一次把几十个群全打出去」撞限流。
-        todo = [g for g in sorted(candidates)
-                if not (self.group_names.lookup(name, g) or self.group_names.has_failed(name, g))]
+        todo = [g for g in candidates
+                if not self.group_names.has_failed(name, g)
+                and not self.group_names.is_pending(name, g)
+                and not (self.group_names.lookup(name, g)
+                         and not self.group_names.is_stale(name, g))]
         if not todo:
             return
+        # 公平：最久没更新的排前面（避免群多时字母序靠前的总是抢先、后面的饿死）
+        try:
+            todo.sort(key=lambda g: self.group_names.last_updated(name, g))
+        except Exception:
+            todo.sort()
         batch = todo[: self._PREFETCH_BATCH]
-        if self._group_prefetch_task is not None and not self._group_prefetch_task.done():
-            # 上一批还没跑完：本轮先不排队，交给下一轮（15s 后）
-            return
         pulled = 0
         for gid in batch:
             try:
@@ -3267,16 +3839,19 @@ class QQOfficialGroupBridge(BasePlugin):
             except Exception:
                 pass
         if pulled:
-            logger.info(
-                "[QQBOT-BRIDGE] %s: 已为 %d 个已知群排队补拉群名（分批进行，"
-                "避免撞接口限流；这样刚装插件/刚重启也能看到中文群名）",
-                name, pulled,
-            )
+            _now = time.monotonic()
+            if not self._group_prefetch_log_at or (_now - self._group_prefetch_log_at) > 300:
+                self._group_prefetch_log_at = _now
+                logger.info(
+                    "[QQBOT-BRIDGE] %s: 已为 %d 个已知群排队补拉/刷新群名（分批串行，"
+                    "避免撞接口限流；新装/重启能看到中文群名，群改名也会按 TTL 跟上）",
+                    name, pulled,
+                )
 
-    #: 群名接口官方限 **30 QPM** ⇒ 本地再保守一点，串行 + 间隔，
-    #: 避免"刚装插件时一次把几十个群全打出去"撞限流（那会被平台拒一整分钟）。
-    _PREFETCH_GAP = 0.4           # 每个群之间的最小间隔（秒）≈ 150 QPM 上限内
-    _PREFETCH_BATCH = 20          # 单轮最多排队多少个（其余留给后续巡检）
+    #: 群名接口官方限 **30 QPS**（2026-12 文档）⇒ 实际单飞串行 + 0.05s 间隔
+    #: （group_names._MIN_GAP）上限 ≈ 20/s，远低于限流；这里每 15s 巡检最多排队
+    #: `_PREFETCH_BATCH` 个（默认 1 分钟 TTL 时，200 个群可在一轮内全部刷新）。
+    _PREFETCH_BATCH = 200         # 单轮最多排队多少个（其余留给后续巡检）
 
     def _capability_of(self, adapter):
         """3.0 的会话级数据（如 `_group_reply_ids`）搬到了能力对象上。
@@ -4083,6 +4658,66 @@ class QQOfficialGroupBridge(BasePlugin):
                 continue
         return False
 
+    async def _sync_renamed_titles(self, gre: list, ire: list, mgr) -> None:
+        """群改名 / 用户改名 ⇒ 把**仍是旧名**的会话标题跟着改（用户自定义标题不动）。
+
+        只在标题 == 旧名时改（说明这个标题是我们/系统自动写的）；
+        与 `_backfill_worker`（只补 openid 标题）互补，保证前后端名字一致。
+        """
+        try:
+            sessions = await self._sessions_snapshot(mgr)
+            if not sessions:
+                return
+            fixed = 0
+            for adapter_name, gid, old, new in (gre or []):
+                for s in sessions:
+                    try:
+                        if str(getattr(s, "adapter_name", "")) != str(adapter_name):
+                            continue
+                        if str(getattr(s, "session_type", "")) != "gm":
+                            continue
+                        sid = str(getattr(s, "session_id", "") or "")
+                        bare = self._bare_id_from_session(sid) or sid
+                        if str(bare) != str(gid) and sid != str(gid):
+                            continue
+                        if str(getattr(s, "session_title", "") or "") != str(old):
+                            continue
+                        key = f"{adapter_name}:gm:{sid}"
+                        if await self._set_session_title(mgr, key, new):
+                            fixed += 1
+                            try:
+                                s.session_title = new
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+            for adapter_name, uid, old, new in (ire or []):
+                for s in sessions:
+                    try:
+                        if str(getattr(s, "adapter_name", "")) != str(adapter_name):
+                            continue
+                        if str(getattr(s, "session_type", "")) != "dm":
+                            continue
+                        sid = str(getattr(s, "session_id", "") or "")
+                        bare = self._bare_id_from_session(sid) or sid
+                        if str(bare) != str(uid) and sid != str(uid):
+                            continue
+                        if str(getattr(s, "session_title", "") or "") != str(old):
+                            continue
+                        key = f"{adapter_name}:dm:{sid}"
+                        if await self._set_session_title(mgr, key, new):
+                            fixed += 1
+                            try:
+                                s.session_title = new
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+            if fixed:
+                logger.info("[QQBOT-BRIDGE] 已同步 %d 个会话标题（群/用户改名）", fixed)
+        except Exception as exc:
+            logger.debug("[QQBOT-BRIDGE] 同步改名会话标题失败（忽略）: %s", exc)
+
     def _backfill_session_titles(self, name: str, adapter, force: bool = False) -> None:
         """把**已存在**会话的名字补成中文（群名 / 私聊昵称）—— 同步入口，后台执行。
 
@@ -4193,13 +4828,13 @@ class QQOfficialGroupBridge(BasePlugin):
         if not self.group_name_enabled or not group_id:
             return str(group_id)
         cached = self.group_names.lookup(adapter_name, str(group_id))
-        if cached:
+        if cached and not self.group_names.is_stale(adapter_name, str(group_id)):
             return cached
         try:
             self.group_names.schedule_fetch(adapter, adapter_name, str(group_id), client, logger)
         except Exception as exc:
             logger.debug("[QQBOT-BRIDGE] 排队群名拉取失败: %s", exc)
-        return str(group_id)
+        return cached or str(group_id)
 
     # ------------------------------------------------------------------ #
     # 成员事件（1<<24）：成员进出 / 加群申请
@@ -4238,12 +4873,22 @@ class QQOfficialGroupBridge(BasePlugin):
         elif not self.member_notice_enabled:
             return
         body = normalize_body(payload) or {}
+        group_id = str(body.get("group_openid") or "")
+        member_id = str(body.get("member_openid") or body.get("op_member_openid") or "")
+        # ★ 首次见到的人（进群/申请）用官方用户资料接口补真名（最新、10 QPS；
+        #   未知才查，已知名字按 name_refresh_seconds 保鲜）
+        try:
+            if member_id and not self._is_non_user_uid(member_id):
+                await self.learn_peer_names(
+                    adapter.get_client() if adapter is not None else None,
+                    is_group=bool(group_id), target_id=group_id or name,
+                    sender_id=member_id, timeout=0.8)
+        except Exception:
+            pass
         text = describe_member_event(event_name, body, self.group_names, name,
                                      identities=self.identities)
         if not text:
             return
-        group_id = str(body.get("group_openid") or "")
-        member_id = str(body.get("member_openid") or body.get("op_member_openid") or "")
         self._member_events += 1
         if self._member_events <= 3:
             logger.info("[QQBOT-BRIDGE] 成员事件 #%d：%s", self._member_events, text)
@@ -4252,6 +4897,67 @@ class QQOfficialGroupBridge(BasePlugin):
             sender_id=member_id or "system",
             is_group=bool(group_id),
             text=text,
+            adapter=adapter, adapter_name=name,
+        )
+
+    # ------------------------------------------------------------------ #
+    # 生命周期 / 权限 / 范围事件（1<<25；无需额外订阅位）
+    # ------------------------------------------------------------------ #
+    def _make_lifecycle_handler(self, adapter, name: str, event_name: str):
+        async def _handler(payload):
+            try:
+                await self._on_lifecycle_event(adapter, name, payload, event_name)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[QQBOT-BRIDGE] 生命周期事件处理失败（%s）: %s",
+                             event_name, exc)
+        return _handler
+
+    async def _on_lifecycle_event(self, adapter, name: str, payload, event_name: str):
+        if not self.enabled or not self.lifecycle_notice_enabled:
+            return
+        body = lifecycle_body_of(payload)
+        # ★ 相关成员/操作者用官方用户资料接口补真名（最新；已知名字按节流保鲜）
+        try:
+            _gid = str(body.get("group_openid") or "")
+            _uids = []
+            for _k in ("member_openid", "op_member_openid", "openid"):
+                _u = str(body.get(_k) or "")
+                if _u and _u not in _uids and not self._is_non_user_uid(_u):
+                    _uids.append(_u)
+            _client = adapter.get_client() if adapter is not None else None
+            for _u in _uids[:2]:
+                await self.learn_peer_names(
+                    _client, is_group=bool(_gid), target_id=_gid or _u,
+                    sender_id=_u, timeout=0.8)
+        except Exception:
+            pass
+        info = describe_lifecycle_event(
+            event_name, body, identities=self.identities,
+            adapter_name=name, group_names=self.group_names)
+        if not info:
+            return
+        text, is_group, target_id, sender_id, wake = info
+        if event_name in ("c2c_msg_receive", "c2c_msg_reject"):
+            uid = str(body.get("openid") or "")
+            if uid:
+                self._user_proactive.pop(uid, None)
+                self._user_proactive[uid] = event_name == "c2c_msg_receive"
+                while len(self._user_proactive) > 2048:
+                    self._user_proactive.pop(next(iter(self._user_proactive)))
+        if not target_id:
+            return
+        self._lifecycle_events = getattr(self, "_lifecycle_events", 0) + 1
+        if self._lifecycle_events <= 3:
+            logger.info("[QQBOT-BRIDGE] 生命周期事件 #%d：%s",
+                        self._lifecycle_events, text[:160])
+        self.publish_synthetic_event(
+            target_id=target_id,
+            sender_id=sender_id or "system",
+            is_group=bool(is_group),
+            text=text,
+            adapter=adapter,
+            adapter_name=name,
+            wake=bool(wake),
         )
 
     # ------------------------------------------------------------------ #
@@ -4405,8 +5111,13 @@ class QQOfficialGroupBridge(BasePlugin):
             send_message_obj, _swapped = coerce_media_chain(
                 send_message_obj, self.sticker_tags)
             try:
-                return await _send_message_inner(target_id, send_message_obj, is_group,
+                _res = await _send_message_inner(target_id, send_message_obj, is_group,
                                                  *args, **kwargs)
+                try:
+                    self._note_send_result(adapter, str(target_id), is_group, _res)
+                except Exception:
+                    pass
+                return _res
             finally:
                 restore_media_chain(send_message_obj, _swapped)
                 if _pr is not None and _pr_tok is not None:
@@ -4440,20 +5151,28 @@ class QQOfficialGroupBridge(BasePlugin):
             #
             #   触发条件：**同一条消息里既有 `<reply>` 又有 `<markdown>`**
             #   （模型很喜欢这么写）—— 所以不是每次都出，属于"偶尔全坏"。
-            md_text = kb = None
+            md_text = kb = card = suggest = None
             try:
-                if self.markdown_enabled or self.keyboard_enabled:
-                    found_md, found_kb, changed = split_markdown_and_keyboard(send_message_obj)
+                if (self.markdown_enabled or self.keyboard_enabled
+                        or self.card_enabled or self.suggest_enabled):
+                    found_md, found_kb, found_card, found_sug, changed = \
+                        split_outgoing_markers(send_message_obj)
                     if changed:
                         if self.markdown_enabled:
                             md_text = found_md
                         if self.keyboard_enabled:
                             kb = found_kb
+                        if self.card_enabled:
+                            card = found_card
+                        if self.suggest_enabled:
+                            suggest = found_sug
             except Exception as exc:
                 logger.debug("[QQBOT-BRIDGE] 提取 markdown/keyboard 失败: %s", exc)
 
             md_token = PENDING_MD.set(md_text)
             kb_token = PENDING_KB.set(kb)
+            card_token = PENDING_CARD.set(card)
+            sug_token = PENDING_SUGGEST.set(suggest)
             # ★ 按钮策略声明（来自 <keyboard> 属性 / JSON kirai）：挂在元素上，
             #   这里转成 contextvar 传给 api_send（**不进载荷**）。
             _spec_token = PENDING_KB_SPEC.set(_kb_spec_of(send_message_obj))
@@ -4483,6 +5202,8 @@ class QQOfficialGroupBridge(BasePlugin):
                             "官方只支持 markdown 消息带按钮，拆开才能两者都正常")
                     _t1 = PENDING_MD.set(None)
                     _t2 = PENDING_KB.set(None)
+                    _t3c = PENDING_CARD.set(None)
+                    _t3s = PENDING_SUGGEST.set(None)
                     res_media = None
                     try:
                         res_media = await original(target_id, _media_chain, is_group, *args, **kwargs)
@@ -4494,6 +5215,11 @@ class QQOfficialGroupBridge(BasePlugin):
                     finally:
                         PENDING_MD.reset(_t1)
                         PENDING_KB.reset(_t2)
+                        try:
+                            PENDING_CARD.reset(_t3c)
+                            PENDING_SUGGEST.reset(_t3s)
+                        except Exception:
+                            pass
                     # 第二条：正文 + 按钮（不带引用，避免两条都挂同一条引用）
                     _t3 = QUOTE_REF.set(None)
                     try:
@@ -4511,6 +5237,11 @@ class QQOfficialGroupBridge(BasePlugin):
                 PENDING_KB_SPEC.reset(_spec_token)   # 审计修复：这条路径原来漏了重置
                 PENDING_KB.reset(kb_token)
                 PENDING_MD.reset(md_token)
+                try:
+                    PENDING_CARD.reset(card_token)
+                    PENDING_SUGGEST.reset(sug_token)
+                except Exception:
+                    pass
             if result is not None and bool(getattr(result, "ok", True)):
                 return result
             err = str(getattr(result, "err", "") or "")
@@ -4704,6 +5435,10 @@ class QQOfficialGroupBridge(BasePlugin):
                     # Keep the trailing space the core's own At branch adds, so the
                     # rendered text is byte-for-byte what users had before.
                     rewritten.append(Text(at_user_markup(pid, style) + " "))
+                elif pid == "all" and getattr(self, "at_all_markup", "auto") != "off":
+                    # 官方 2026-10-26 起支持 <qqbot-at-everyone />（群文本/markdown，
+                    # 需管理员、每群每天 1 次）；失败时 api 层会回退成纯文本 @全体成员。
+                    rewritten.append(Text("<qqbot-at-everyone /> "))
                 else:
                     name = getattr(element, "nickname", None) or pid or "全体成员"
                     rewritten.append(Text("@" + name))
@@ -4852,15 +5587,21 @@ class QQOfficialGroupBridge(BasePlugin):
         #   ⇒ 必须先提取 markdown / keyboard，与其它发送路径（2.x `_patch_send_path`、
         #     3.0 `_patch_send_entry`、api 层）**完全一致**。
         text_content = self._adapter_attr(adapter, "_text_content")
-        md_text = kb = None
-        if self.markdown_enabled or self.keyboard_enabled:
+        md_text = kb = card = suggest = None
+        if (self.markdown_enabled or self.keyboard_enabled
+                or self.card_enabled or self.suggest_enabled):
             try:
-                found_md, found_kb, changed = split_markdown_and_keyboard(send_message_obj)
+                found_md, found_kb, found_card, found_sug, changed = \
+                    split_outgoing_markers(send_message_obj)
                 if changed:
                     if self.markdown_enabled:
                         md_text = found_md
                     if self.keyboard_enabled:
                         kb = found_kb
+                    if self.card_enabled:
+                        card = found_card
+                    if self.suggest_enabled:
+                        suggest = found_sug
             except Exception as exc:
                 logger.debug("[QQBOT-BRIDGE] 主动兜底：提取 markdown/keyboard 失败: %s", exc)
 
@@ -4893,6 +5634,23 @@ class QQOfficialGroupBridge(BasePlugin):
         payload = {"msg_type": 7 if media else 0, "content": content or None, "msg_seq": 1}
         if media:
             payload["media"] = media
+        if isinstance(card, dict) and card.get("content"):
+            payload = {"msg_type": 8, "card": card, "msg_seq": 1}
+            content = None
+            md_text = None
+        elif suggest and not is_group and not media:
+            try:
+                clean = [str(x).strip() for x in suggest if str(x).strip()][:3]
+                clean = [x for x in clean if len(x) <= 20]
+                if clean:
+                    payload["suggest_prompt"] = [{"text": x} for x in clean]
+            except Exception:
+                pass
+        _wake_used = False
+        if (not is_group and not media and not card
+                and self._wakeup_eligible(str(target_id))):
+            payload["is_wakeup"] = True
+            _wake_used = True
         # 主动通道同样遵守「纯文本没有 @ 能力」：正文带 @ 标记时改按 markdown 发，
         # 失败（无原生 MD 权限）退回剥掉标记的纯文本 —— 与被动路径（v1.1.9）同一语义
         #
@@ -4925,7 +5683,28 @@ class QQOfficialGroupBridge(BasePlugin):
             else:
                 result = await client.api.post_c2c_message(openid=target_id, **payload)
         except Exception as exc:
-            if md_text is not None:
+            try:
+                if is_group and is_mute_error(exc):
+                    self.mute.note_failure(
+                        str(getattr(getattr(adapter, "info", None), "name", "") or ""),
+                        str(target_id))
+            except Exception:
+                pass
+            if payload.get("is_wakeup"):
+                # 互动召回被拒 → 去掉 is_wakeup 重试一次（退回普通主动消息）
+                try:
+                    payload.pop("is_wakeup", None)
+                    _wake_used = False
+                    if is_group:
+                        result = await client.api.post_group_message(group_openid=target_id, **payload)
+                    else:
+                        result = await client.api.post_c2c_message(openid=target_id, **payload)
+                    exc = None
+                except Exception as exc3:
+                    exc = exc3
+            if exc is None:
+                pass
+            elif md_text is not None:
                 try:
                     payload = {"msg_type": 0, "content": strip_at_markup(md_text), "msg_seq": 1}
                     if is_group:
@@ -4944,6 +5723,14 @@ class QQOfficialGroupBridge(BasePlugin):
 
         self._last_proactive[target_id] = now
         self._proactive_count += 1
+        try:
+            self.mute.note_success(
+                str(getattr(getattr(adapter, "info", None), "name", "") or ""),
+                str(target_id))
+        except Exception:
+            pass
+        if _wake_used:
+            self._mark_wakeup_used(str(target_id))
         # ★ `_result_message_id` 在 3.0 上也在能力对象上 ⇒ 用统一解析器
         result_id = self._adapter_attr(adapter, "_result_message_id")
         message_id = result_id(result) if callable(result_id) else None
@@ -4968,6 +5755,14 @@ class QQOfficialGroupBridge(BasePlugin):
         #   message can wake the bot; the proactive path must do the same.
         try:
             sent_ref = extract_sent_ref_idx(result)
+            if message_id:
+                table = getattr(adapter, "_qqbot_bridge_sent_ids", None)
+                if not isinstance(table, dict):
+                    table = OrderedDict()
+                    adapter._qqbot_bridge_sent_ids = table
+                table[(bool(is_group), str(target_id), str(message_id))] = True
+                while len(table) > 1024:
+                    table.popitem(last=False)
             refs = self._adapter_attr(adapter, "_message_references")
             if isinstance(refs, dict) and sent_ref and message_id:
                 refs[(bool(is_group), str(target_id), message_id)] = sent_ref
@@ -5009,7 +5804,16 @@ class MarkdownTag(_BridgeTag):
         text = (value or "").strip()
         if not text:
             return []
-        return [MarkdownText(text)]
+        out = [MarkdownText(text)]
+        # v1.7.0：<markdown suggest="A|B|C"> 附带单聊建议回复（原 <suggest> 标签并入）
+        try:
+            if isinstance(kwargs, dict) and kwargs.get("suggest"):
+                items = validate_suggest(str(kwargs.get("suggest") or ""), kwargs or {})
+                if items:
+                    out.append(SuggestMarker(items))
+        except Exception:
+            pass
+        return out
 
 
 class KeyboardTag(_BridgeTag):
@@ -5050,6 +5854,17 @@ class KeyboardTag(_BridgeTag):
                 "已原样发送；若客户端显示异常，检查模型给的样式值",
                 _stats["bad_style"])
         return [_marker]
+
+
+class CardTag(_BridgeTag):
+    name = "card"
+    description = CARD_TAG_DESCRIPTION
+
+    async def handle(self, value: str, **kwargs):
+        card = validate_card(value or "", kwargs or {})
+        if not card:
+            return []
+        return [CardMarker(card)]
 
 
 # --------------------------------------------------------------------------- #

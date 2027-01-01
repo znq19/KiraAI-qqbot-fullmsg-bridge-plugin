@@ -587,10 +587,11 @@ async def main():
     from core.chat.message_elements import At as _At2, Text as _Text2
     encoded = adapter._text_content([_At2("9CD54739CC9BAA46B93243088802DC72", "周武"), _Text2("哥ww")])
     check("★ 发出的 @ 是标记而不是纯文本 @昵称（默认 legacy 形态）",
-          encoded == '<@9CD54739CC9BAA46B93243088802DC72>哥ww', encoded)
+          encoded == '<@9CD54739CC9BAA46B93243088802DC72> 哥ww', encoded)
     encoded2 = adapter._text_content([_Text2("hi"), _At2("all", "全体成员")])
-    check("pid=all 退化成文本（平台不支持 @全体）",
-          "qqbot-at-user" not in encoded2, encoded2)
+    check("pid=all 不再是 qqbot-at-user（v1.7.0 起用 <qqbot-at-everyone />）",
+          "qqbot-at-user" not in encoded2
+          and ("qqbot-at-everyone" in encoded2 or "@全体成员" in encoded2), encoded2)
 
     # ---- 15. 富内容归一化（真实适配器渲染） ----
     while not bus.empty():
