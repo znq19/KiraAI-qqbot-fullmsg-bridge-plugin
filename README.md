@@ -166,7 +166,7 @@ websocket 回调最外层就被丢掉了 —— 报错是它唯一的痕迹。
 | `lifecycle_notice_enabled` | 开 | 通知生命周期事件：成员角色变更、机器人管理员权限变更、接收范围变更、主动消息开关变更、机器人进退群、好友增删、用户主动消息开关、订阅消息授权 |
 | `at_all_markup` | `auto` | `@全体成员`：`auto`＝用 `<qqbot-at-everyone />`（需管理员、每群每天 1 次，失败回退纯文本）；`off`＝只用纯文本 |
 | `card_enabled` | 开 | 注册 `<card>` 标签：图文卡片（msg_type=8） |
-| `suggest_enabled` | 关 | 注册 `<suggest>` 标签：单聊自动建议（最多 3 条、每条 ≤20 字） |
+| `suggest_enabled` | 关 | 允许 `<markdown suggest="A|B|C">` 属性：单聊建议回复（最多 3 条、每条 ≤20 字；需 markdown 开启） |
 | `share_link_enabled` | 开 | 启用 `create_qq_invite_link` 工具（生成邀请加好友链接） |
 | `wakeup_enabled` | 关 | 主动私聊使用官方「互动召回」`is_wakeup`（30 天内 4 个周期各 1 条） |
 | `mute_aware_enabled` | 开 | 禁言感知：发送遇到「机器人被禁言」错误时记录状态，下一次请求用非持久提示告诉模型（不陈旧、不额外发消息） |
@@ -635,7 +635,7 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 - **原生共存**：核心若已原生处理（如 PR #602，事件已是 notice）→ 不转换、不重发，只做同事件增强（raw / 真实 action / group_nickname / bot 过滤）；双世界（原版 / 打补丁）测试均断言单事件无重复。
 - **生命周期事件（都在 1<<25，无需额外订阅位）**：`GROUP_MEMBER_ROLE_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE`、`GROUP_BOT_RECV_SCOPE_CHANGE`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`、`GROUP_ADD_ROBOT`、`GROUP_DEL_ROBOT`、`FRIEND_ADD`、`FRIEND_DEL`、`C2C_MSG_RECEIVE/REJECT`、`SUBSCRIBE_MESSAGE_STATUS`。
 - **新工具/增强**：`get_qq_user_info`（昵称/头像/是否接收主动消息；可选视觉模型看头像）、群公告与入群须知、`create_qq_invite_link`（邀请链接）；`get_qq_bot_state` 补管理员权限项、`get_qq_group_info` 补群主（v1.7.0 最终形态见下方「工具合并」）。
-- **官方特有能力**：`<card>` 图文卡片（msg_type=8，失败回退纯文本）、`<suggest>` 单聊自动建议（默认关）、`@全体成员` `<qqbot-at-everyone />`（auto，失败回退）、markdown 指令标签写进描述、`is_wakeup` 互动召回（默认关）。
+- **官方特有能力**：`<card>` 图文卡片（msg_type=8，失败回退纯文本）、`<markdown suggest="…">` 单聊自动建议（默认关）、`@全体成员` `<qqbot-at-everyone />`（auto，失败回退）、markdown 指令标签写进描述、`is_wakeup` 互动召回（默认关）。
 - **大文件分片上传**：本地媒体 >4.5MB 自动走 `upload_prepare/upload_part_finish`（之前 base64 直传 >5MB 必失败）。
 - **素材管理**：markdown 图片优先上传官方素材库拿 `qqbot-media://`（90 天滑动有效，磁盘缓存，重启不重传）；失败回退分片上传。
 - **禁言感知**：发送失败（40054002/850018）记录状态（短 TTL，现算到期、不陈旧），下一次 LLM 请求注入非持久提示（不额外发消息、不唤醒）；发送成功立即清除。

@@ -1267,6 +1267,8 @@ class QQOfficialGroupBridge(BasePlugin):
 
         全程 best-effort：任何异常都不影响事件发布（占位兜底）。
         """
+        if client is None:
+            return
         try:
             adapter = None
             adapter_name = ""
@@ -1804,8 +1806,14 @@ class QQOfficialGroupBridge(BasePlugin):
             try:
                 _mgr = getattr(self.ctx, "session_mgr", None)
                 if _mgr is not None:
-                    asyncio.get_running_loop().create_task(
+                    _t = asyncio.get_running_loop().create_task(
                         self._sync_renamed_titles(_gre, _ire, _mgr))
+                    try:
+                        self._backfill_tasks.append(_t)
+                        while len(self._backfill_tasks) > 50:
+                            self._backfill_tasks.pop(0)
+                    except Exception:
+                        pass
             except Exception as exc:
                 logger.debug("[QQBOT-BRIDGE] 改名同步会话标题调度失败（忽略）: %s", exc)
         for name, adapter in adapters:

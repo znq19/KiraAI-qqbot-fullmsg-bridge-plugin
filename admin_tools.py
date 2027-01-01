@@ -1296,7 +1296,9 @@ class GetQQGroupInfoMergedTool(_ApiTool):
         raw_inc = include
         if isinstance(raw_inc, str):
             raw_inc = raw_inc.replace("，", ",").split(",")
-        inc = [str(x).strip().lower() for x in (raw_inc or []) if str(x).strip()]
+        elif not isinstance(raw_inc, (list, tuple, set)):
+            raw_inc = [raw_inc] if raw_inc else []
+        inc = [str(x).strip().lower() for x in raw_inc if str(x).strip()]
         enabled = {
             "info": _flag(self.ctx, "group_info_enabled", True),
             "announces": _flag(self.ctx, "group_announce_enabled", True),
