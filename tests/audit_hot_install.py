@@ -102,7 +102,7 @@ def main():
           and gn_src.index("async with _sem:") < gn_src.index("await asyncio.sleep(_MIN_GAP)"))
     check("★ 单发路径零延迟（只有真的还有排队时才等）",
           "len(self._pending) - 1 > 0" in gn_src)
-    check("★ 补拉分批（单轮最多 20 个，其余留给下一轮）",
+    check("★ 补拉分批（单轮最多 200 个，其余留给下一轮）",
           "_PREFETCH_BATCH" in main_src)
     check("★ 已在排队的群不重复排队（is_pending 挡，避免堆积）",
           "is_pending" in main_src and "def is_pending" in gn_src)
