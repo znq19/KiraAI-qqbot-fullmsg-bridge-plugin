@@ -434,6 +434,19 @@ async def test_at_nickname_learning():
           p.identities.lookup("qqo", "AAA111") == "阿明",
           str(p.identities.lookup("qqo", "AAA111")))
 
+    # 昵称 == uid（核心在没名字时会回退成 user_id）→ 不该把 openid 当名字写进通讯录
+    ev2 = SimpleNamespace(
+        adapter=SimpleNamespace(name="qqo"),
+        session=SimpleNamespace(session_type="dm"),
+        message=SimpleNamespace(
+            sender=SimpleNamespace(user_id="RAWUID9", nickname="RAWUID9"),
+            message_id="M2", chain=[]),
+    )
+    p._learn_peer_from_event(ev2)
+    check("昵称==uid 不写进通讯录（不把 openid 当名字）",
+          p.identities.lookup("qqo", "RAWUID9") is None,
+          str(p.identities.lookup("qqo", "RAWUID9")))
+
 
 async def main():
     await test_button_and_lifecycle_names()
