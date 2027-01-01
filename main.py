@@ -5899,6 +5899,22 @@ class QQOfficialGroupBridge(BasePlugin):
                     exc = exc3
             if exc is None:
                 pass
+            elif isinstance(payload.get("card"), dict) and (
+                    "转存失败" in _exc_text
+                    or any(c in _exc_text for c in (
+                        "304061", "22006", "340069", "304004", "50035007", "40034004"))):
+                # 主动卡片被拒/图片转存失败 → 退回纯文本（标题+描述+链接），不丢消息
+                try:
+                    cc = (payload.get("card") or {}).get("content") or {}
+                    txt = "\n".join(str(x) for x in (
+                        cc.get("title"), cc.get("description"), cc.get("url")) if x)
+                    payload = {"msg_type": 0, "content": txt or "[card]", "msg_seq": 1}
+                    result = await self._proactive_post(client, is_group, target_id, payload)
+                    logger.warning(
+                        "[QQBOT-BRIDGE] 主动图文卡片发送失败（%s），已退回纯文本+链接", _exc_text[:120])
+                except Exception as exc2:
+                    logger.warning("[QQBOT-BRIDGE] 主动消息发送失败: %s", exc2)
+                    return KiraIMSentResult(ok=False, err="proactive send failed: %s" % exc2)
             elif md_text is not None and (
                     looks_like_md_reject(exc)
                     or "qqbot-at-everyone" in str(md_text)):

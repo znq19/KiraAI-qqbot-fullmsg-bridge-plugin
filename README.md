@@ -1,4 +1,4 @@
-# KiraAI-qqbot-fullmsg-bridge-plugin/QQ官方bot增强 v1.7.1
+# KiraAI-qqbot-fullmsg-bridge-plugin/QQ官方bot增强 v1.7.2
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI-qqbot-fullmsg-bridge-plugin)
 
@@ -629,6 +629,16 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 ## 更新日志
 
 <details open>
+<summary><b>v1.7.2</b> — 图文卡片图片转存失败（50035007）自动恢复：自行转存图片重发 / 退回纯文本</summary>
+
+- **修复（线上）**：图文卡片 `pic_url` 被平台转存失败（`50035007 图片转存失败`，错误里没有我们原来识别的拒绝码）⇒ 原逻辑直接抛错、消息丢失。
+- 现在：识别该错误后先尝试**自己转存**（下载图片 → 上传到 QQ 的 COS）并用新地址重发卡片；转存仍失败则退回**纯文本（标题+描述+链接）**，消息绝不丢。主动消息的卡片同样有纯文本回退。
+- `<card>` 标签说明补充：`pic_url` 必须是真实可访问的图片直链（不要编造地址，模型瞎编的图床地址会转存失败）。
+- 全量 77 套件 3.x 通过（2036 项，0 失败）。
+
+</details>
+
+<details>
 <summary><b>v1.7.1</b> — 卡片/建议/召回走 HTTP 直发（修 botpy TypeError）+ 禁言感知修复 + 配置中文名 + 戳一戳回复去自动 @</summary>
 
 - **修复（线上）**：botpy 1.2.x 的 `post_*_message` 是显式参数签名（没有 `card`/`suggest_prompt`/`is_wakeup`）⇒ 图文卡片/单聊建议/互动召回发送必报 TypeError；现这些字段改走官方 HTTP 直发（其余消息仍走 botpy 方法，零行为变化）；卡片/建议被拒的重试与回退同样走直发。

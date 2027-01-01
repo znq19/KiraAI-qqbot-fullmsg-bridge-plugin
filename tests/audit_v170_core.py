@@ -609,6 +609,27 @@ async def test_proactive_no_duplicate():
     from core.chat.message_elements import Text as _Text
     res3 = await plugin._proactive_send(adapter, "U1", [_Text("hi")], False)
     check("主动召回超时：只请求一次（不重试）", len(calls3) == 1, f"calls={len(calls3)}")
+
+    # 主动卡片：图片转存失败 → 退回纯文本+链接（不丢消息）
+    from rich_content import CardMarker
+    calls4 = []
+
+    async def card_transfer_fail(**kw):
+        calls4.append(kw)
+        if kw.get("msg_type") == 8:
+            raise RuntimeError("图片转存失败，请稍后重试")
+        return {"id": "CARD-TXT"}
+
+    adapter.client.api.post_group_message = card_transfer_fail
+    card_chain = [CardMarker({"type": "tuwen", "content": {
+        "title": "标题A", "description": "描述B", "url": "https://x.y",
+        "pic_url": "https://img.example/a.png"}})]
+    res4 = await plugin._proactive_send(adapter, "G9", card_chain, True)
+    check("主动卡片图片转存失败：退回纯文本+链接",
+          res4.ok and len(calls4) == 2 and calls4[-1].get("msg_type") == 0
+          and "标题A" in str(calls4[-1].get("content"))
+          and "https://x.y" in str(calls4[-1].get("content")),
+          f"calls={[(c.get('msg_type')) for c in calls4]}")
     if hasattr(plugin, "terminate"):
         await plugin.terminate()
 
