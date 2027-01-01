@@ -2498,7 +2498,7 @@ class QQOfficialGroupBridge(BasePlugin):
                               *args, pass_is_group: bool = True, **kwargs):
         """群聊回复不挂被动 msg_id（按主动消息发送）⇒ QQ 不会自动 @ 提问者。
 
-        只有 `group_reply_without_anchor` 打开且是群聊时生效：
+        只有 `nudge_reply_without_anchor` 打开、且当前是「戳一戳触发的那一轮」时生效：
         * 临时摘掉核心记着的"最新被动回复 id"，核心就会按主动消息发送（不带 msg_id）；
         * 主动消息失败（如群主关闭了「机器人主动在群聊内发言」）→ 还原并退回被动回复，
           消息绝不丢；
@@ -2549,8 +2549,17 @@ class QQOfficialGroupBridge(BasePlugin):
             _restore()
             return res
         _restore()
-        logger.debug("[QQBOT-BRIDGE] 群聊无锚点发送失败（%s）→ 退回被动回复",
-                     str(getattr(res, "err", "") or "")[:80])
+        _err = str(getattr(res, "err", "") or "")
+        # 只有"主动消息不可用/被拒"才退回被动；网络超时等不确定失败**不重试**
+        # （否则可能把已经发出去的再发一遍 ⇒ 重复消息）。
+        _retryable = (
+            "needs a valid received message" in _err
+            or "proactive messages are disabled" in _err
+            or "40034105" in _err or "40034100" in _err
+        )
+        if not _retryable:
+            return res
+        logger.debug("[QQBOT-BRIDGE] 群聊无锚点发送失败（%s）→ 退回被动回复", _err[:80])
         return await _call()
 
     def _note_inbound_dm(self, target_id: str) -> None:

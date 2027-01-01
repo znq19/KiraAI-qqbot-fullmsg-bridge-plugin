@@ -417,7 +417,7 @@ async def test_mute_from_http_guard():
 
 
 
-async def test_group_reply_without_anchor():
+async def test_nudge_reply_without_anchor():
     print("\n[9] 戳一戳回复不挂引用锚点（nudge_reply_without_anchor，默认开）")
     adapter = S.make_adapter()
     plugin = S.make_plugin(adapter)
@@ -461,6 +461,21 @@ async def test_group_reply_without_anchor():
     check("主动被拒 → 退回被动回复（第二次带 msg_id）",
           calls2 == [None, "RID2"] and res2.ok and adapter._group_reply_ids.get("G2") == "RID2",
           str(calls2))
+
+    # ③.1 不确定失败（超时/ServerError 无码）→ 不退回被动（防重复发送）
+    adapter._group_reply_ids = {"G2B": "RID2B"}
+    calls2b = []
+
+    async def orig_timeout(target, chain, is_group, *a, **k):
+        rid = adapter._group_reply_ids.get(target)
+        calls2b.append(rid)
+        return SimpleNamespace(ok=False, err="Failed to send QQ official message (TimeoutError)")
+
+    plugin._note_poke_turn("qqo", "G2B")
+    res2b = await plugin._send_no_anchor(adapter, "G2B", True, orig_timeout, [])
+    check("超时等不确定失败：不重试（防重复发送）",
+          calls2b == [None] and not res2b.ok and adapter._group_reply_ids.get("G2B") == "RID2B",
+          str(calls2b))
 
     # ④ 普通消息到达 → 清除戳一戳标记（后续回复恢复被动）
     plugin._clear_poke_turn("qqo", "G1")
@@ -525,7 +540,7 @@ async def main():
     await test_chunked_wrapper()
     await test_proactive_extra_fields()
     await test_mute_from_http_guard()
-    await test_group_reply_without_anchor()
+    await test_nudge_reply_without_anchor()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1
