@@ -249,6 +249,11 @@ class ApiSendPatcher:
             try:
                 result = await orig(*args, **kwargs)
             except Exception as exc:
+                # 只有"卡片被平台拒绝"这类明确错误才回退；其它异常（网络超时等）
+                # 必须原样抛出 —— 否则可能把"已经发出去但响应失败"的卡片再发一遍纯文本。
+                if not any(code in str(exc) for code in (
+                        "304061", "22006", "340069", "304004")):
+                    raise
                 # 卡片被拒（如链接/pic 不合法）→ 退回纯文本 + 链接，绝不丢消息
                 try:
                     cc = card.get("content") or {}

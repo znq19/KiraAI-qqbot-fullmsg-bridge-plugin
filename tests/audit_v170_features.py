@@ -363,6 +363,31 @@ def test_api_send_extras():
           and orig.calls[0].get("card"), str(orig.calls))
     check("卡片被拒：退回纯文本+链接（不丢消息）",
           orig.calls[-1].get("msg_type") == 0 and "https://x.y" in str(orig.calls[-1].get("content")))
+
+    # 非"卡片被拒"类异常（如网络超时）必须原样抛出，不能回退成第二条纯文本（防重复发送）
+    class BoomOrig:
+        def __init__(self):
+            self.calls = []
+
+        async def __call__(self, *args, **kwargs):
+            self.calls.append(kwargs)
+            raise RuntimeError("50055001 消息发送异常，请稍后重试")
+
+    boom = BoomOrig()
+    tok = A.PENDING_CARD.set({"type": "tuwen", "content": {"title": "T", "description": "D",
+                                                           "url": "https://x.y"}})
+    try:
+        _raised = False
+        try:
+            asyncio.get_event_loop().run_until_complete(
+                patcher._send(None, boom, True, {}, _client=None, group_openid="G1",
+                              content="x", msg_type=0))
+        except RuntimeError:
+            _raised = True
+    finally:
+        A.PENDING_CARD.reset(tok)
+    check("卡片遇网络/平台异常：原样抛出、不重复发纯文本",
+          _raised and len(boom.calls) == 1, f"raised={_raised} calls={len(boom.calls)}")
     # 建议：只 C2C
     orig2 = FakeOrig()
     tok = A.PENDING_SUGGEST.set(["聊聊天气", "长" * 30, "看书"])

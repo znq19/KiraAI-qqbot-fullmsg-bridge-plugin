@@ -634,7 +634,7 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 - **戳一戳（message_type=104 + nudge）**：对齐 OneBot 原生体验——`is_notice=True`、`is_mentioned=仅戳自己`、正文 `[Poke 用户openid(用户昵称){真实 action}你]`、`raw_message` 补 OneBot `notify/poke` 兼容字段（S/Z/anti-harass/midflight 的戳一戳识别生效）；**名字只用 `username`（不是群名片）**；机器人发起的戳默认忽略；群友互戳默认收集进「群动态」摘要（QQ增强2 同款，不唤醒、非持久注入）。
 - **原生共存**：核心若已原生处理（如 PR #602，事件已是 notice）→ 不转换、不重发，只做同事件增强（raw / 真实 action / group_nickname / bot 过滤）；双世界（原版 / 打补丁）测试均断言单事件无重复。
 - **生命周期事件（都在 1<<25，无需额外订阅位）**：`GROUP_MEMBER_ROLE_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE`、`GROUP_BOT_RECV_SCOPE_CHANGE`、`GROUP_BOT_PROACTIVE_MSG_CHANGE`、`GROUP_ADD_ROBOT`、`GROUP_DEL_ROBOT`、`FRIEND_ADD`、`FRIEND_DEL`、`C2C_MSG_RECEIVE/REJECT`、`SUBSCRIBE_MESSAGE_STATUS`。
-- **新工具**：`get_qq_user_info`（昵称/头像/是否接收主动消息；可选视觉模型看头像）、`get_qq_group_announces`（群公告/入群须知）、`create_qq_invite_link`（邀请链接）；`get_qq_bot_state` 补管理员权限项、`get_qq_group_info` 补群主。
+- **新工具/增强**：`get_qq_user_info`（昵称/头像/是否接收主动消息；可选视觉模型看头像）、群公告与入群须知、`create_qq_invite_link`（邀请链接）；`get_qq_bot_state` 补管理员权限项、`get_qq_group_info` 补群主（v1.7.0 最终形态见下方「工具合并」）。
 - **官方特有能力**：`<card>` 图文卡片（msg_type=8，失败回退纯文本）、`<suggest>` 单聊自动建议（默认关）、`@全体成员` `<qqbot-at-everyone />`（auto，失败回退）、markdown 指令标签写进描述、`is_wakeup` 互动召回（默认关）。
 - **大文件分片上传**：本地媒体 >4.5MB 自动走 `upload_prepare/upload_part_finish`（之前 base64 直传 >5MB 必失败）。
 - **素材管理**：markdown 图片优先上传官方素材库拿 `qqbot-media://`（90 天滑动有效，磁盘缓存，重启不重传）；失败回退分片上传。
