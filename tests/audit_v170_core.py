@@ -416,6 +416,71 @@ async def test_mute_from_http_guard():
         await plugin.terminate()
 
 
+
+async def test_group_reply_without_anchor():
+    print("\n[9] 群聊回复不挂引用锚点（避免 QQ 自动 @）")
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+
+    adapter._group_reply_ids = {"G1": "RID1"}
+    calls = []
+
+    async def orig_ok(target, chain, is_group, *a, **k):
+        calls.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    plugin.group_reply_without_anchor = True
+    res = await plugin._send_no_anchor(adapter, "G1", True, orig_ok, [])
+    check("打开后：发送时临时摘掉 reply id（按主动消息发，不带 msg_id）",
+          calls == [None] and res.ok, str(calls))
+    check("发送后还原 reply id（后续被动回复不受影响）",
+          adapter._group_reply_ids.get("G1") == "RID1")
+
+    # 主动消息被拒 → 自动退回被动回复（消息不丢）
+    adapter._group_reply_ids = {"G2": "RID2"}
+    calls2 = []
+
+    async def orig_reject(target, chain, is_group, *a, **k):
+        rid = adapter._group_reply_ids.get(target)
+        calls2.append(rid)
+        if rid is None:
+            return SimpleNamespace(ok=False, err="40034105 主动消息无权限")
+        return SimpleNamespace(ok=True, err="")
+
+    res2 = await plugin._send_no_anchor(adapter, "G2", True, orig_reject, [])
+    check("主动被拒 → 退回被动回复（第二次带 msg_id）",
+          calls2 == [None, "RID2"] and res2.ok and adapter._group_reply_ids.get("G2") == "RID2",
+          str(calls2))
+
+    # 默认关闭：不动 reply id
+    plugin.group_reply_without_anchor = False
+    adapter._group_reply_ids = {"G3": "RID3"}
+    calls3 = []
+
+    async def orig_plain(target, chain, is_group, *a, **k):
+        calls3.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "G3", True, orig_plain, [])
+    check("默认关：仍按被动回复（带 msg_id）", calls3 == ["RID3"], str(calls3))
+
+    # 私聊不受影响（不碰 _direct_reply_ids）
+    plugin.group_reply_without_anchor = True
+    adapter._direct_reply_ids = {"U1": "DRID1"}
+    calls4 = []
+
+    async def orig_dm(target, chain, is_group, *a, **k):
+        calls4.append(adapter._direct_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "U1", False, orig_dm, [])
+    check("私聊不适用（_direct_reply_ids 原样保留）",
+          calls4 == ["DRID1"] and adapter._direct_reply_ids.get("U1") == "DRID1",
+          str(calls4))
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
 async def main():
     await test_lifecycle_runtime()
     await test_prompt_injection()
@@ -425,6 +490,7 @@ async def main():
     await test_chunked_wrapper()
     await test_proactive_extra_fields()
     await test_mute_from_http_guard()
+    await test_group_reply_without_anchor()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1

@@ -825,6 +825,8 @@ class QQOfficialGroupBridge(BasePlugin):
 
         proactive = cfg.get("section_proactive", {}) or {}
         self.proactive_enabled = bool(proactive.get("proactive_enabled", True))
+        #: 群聊回复不挂被动 msg_id（走主动消息）⇒ QQ 不会自动 @ 提问者
+        self.group_reply_without_anchor = bool(proactive.get("group_reply_without_anchor", False))
         try:
             self.proactive_min_interval = max(0.0, float(proactive.get("proactive_min_interval", 0)))
         except (TypeError, ValueError):
@@ -2427,6 +2429,63 @@ class QQOfficialGroupBridge(BasePlugin):
         except Exception:
             pass
 
+    async def _send_no_anchor(self, adapter, target_id, is_group, original, chain,
+                              *args, pass_is_group: bool = True, **kwargs):
+        """群聊回复不挂被动 msg_id（按主动消息发送）⇒ QQ 不会自动 @ 提问者。
+
+        只有 `group_reply_without_anchor` 打开且是群聊时生效：
+        * 临时摘掉核心记着的"最新被动回复 id"，核心就会按主动消息发送（不带 msg_id）；
+        * 主动消息失败（如群主关闭了「机器人主动在群聊内发言」）→ 还原并退回被动回复，
+          消息绝不丢；
+        * 发送结束无论成败都还原，后续被动回复/计数不受影响。
+        """
+        async def _call():
+            if pass_is_group:
+                return await original(target_id, chain, is_group, *args, **kwargs)
+            return await original(target_id, chain, *args, **kwargs)
+
+        if not is_group or not getattr(self, "group_reply_without_anchor", False):
+            return await _call()
+        holders = []
+        try:
+            cap = self._capability_of(adapter)
+            if cap is not None:
+                holders.append(cap)
+        except Exception:
+            pass
+        holders.append(adapter)
+        saved = []
+        for h in holders:
+            try:
+                d = getattr(h, "_group_reply_ids", None)
+                if isinstance(d, dict) and str(target_id) in d:
+                    saved.append((d, str(target_id), d.pop(str(target_id))))
+            except Exception:
+                continue
+        if not saved:
+            return await _call()
+
+        def _restore():
+            for d, k, v in saved:
+                try:
+                    if k not in d:
+                        d[k] = v
+                except Exception:
+                    pass
+
+        try:
+            res = await _call()
+        except Exception:
+            _restore()
+            raise
+        if res is not None and bool(getattr(res, "ok", True)):
+            _restore()
+            return res
+        _restore()
+        logger.debug("[QQBOT-BRIDGE] 群聊无锚点发送失败（%s）→ 退回被动回复",
+                     str(getattr(res, "err", "") or "")[:80])
+        return await _call()
+
     def _note_inbound_dm(self, target_id: str) -> None:
         """记录私聊最近一次入站时间（互动召回窗口判定用）。"""
         try:
@@ -3402,7 +3461,9 @@ class QQOfficialGroupBridge(BasePlugin):
                 from media_coerce import coerce_media_chain, restore_media_chain
                 chain, _swapped = coerce_media_chain(chain, self.sticker_tags)
                 try:
-                    return await _orig(target_id, chain)
+                    return await bridge._send_no_anchor(
+                        adapter, target_id, _is_group, _orig, chain,
+                        pass_is_group=False)
                 finally:
                     restore_media_chain(chain, _swapped)
                     try:
@@ -5220,7 +5281,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     _t3s = PENDING_SUGGEST.set(None)
                     res_media = None
                     try:
-                        res_media = await original(target_id, _media_chain, is_group, *args, **kwargs)
+                        res_media = await self._send_no_anchor(
+                            adapter, target_id, is_group, original, _media_chain,
+                            *args, **kwargs)
                     except Exception as _exc:
                         logger.warning(
                             "[QQBOT-BRIDGE] 拆分后**媒体那条**发送失败（%s: %s）——"
@@ -5237,7 +5300,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     # 第二条：正文 + 按钮（不带引用，避免两条都挂同一条引用）
                     _t3 = QUOTE_REF.set(None)
                     try:
-                        res_kb = await original(target_id, _rest_chain, is_group, *args, **kwargs)
+                        res_kb = await self._send_no_anchor(
+                            adapter, target_id, is_group, original, _rest_chain,
+                            *args, **kwargs)
                     finally:
                         QUOTE_REF.reset(_t3)
                     if res_kb is not None and bool(getattr(res_kb, "ok", True)):
@@ -5245,7 +5310,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     if res_media is not None and bool(getattr(res_media, "ok", True)):
                         return res_media
                     return res_kb if res_kb is not None else res_media
-                result = await original(target_id, send_message_obj, is_group, *args, **kwargs)
+                result = await self._send_no_anchor(
+                    adapter, target_id, is_group, original, send_message_obj,
+                    *args, **kwargs)
             finally:
                 QUOTE_REF.reset(ref_token)
                 PENDING_KB_SPEC.reset(_spec_token)   # 审计修复：这条路径原来漏了重置
