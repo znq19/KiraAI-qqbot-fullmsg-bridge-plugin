@@ -289,6 +289,71 @@ class FakeClientStub:
         _http = SimpleNamespace(request=None)
 
 
+async def test_proactive_extra_fields():
+    print("\n[7] 主动消息：card/suggest_prompt/is_wakeup 走 HTTP 直发（botpy 不支持这些字段）")
+    import smoke_v3 as S
+
+    a = S.make_adapter()
+    p = S.make_plugin(a)
+
+    class Http:
+        def __init__(self):
+            self.reqs = []
+
+        async def request(self, route, **kw):
+            self.reqs.append({"url": route.url, "json": kw.get("json")})
+            return {"id": "P-HTTP"}
+
+    class StrictApi:
+        def __init__(self, http):
+            self._http = http
+            self.calls = []
+
+        async def post_group_message(self, group_openid=None, msg_type=0, content=None,
+                                     embed=None, ark=None, message_reference=None, media=None,
+                                     msg_id=None, msg_seq=1, event_id=None, markdown=None,
+                                     keyboard=None):
+            self.calls.append({"group_openid": group_openid, "msg_type": msg_type,
+                               "content": content})
+            return {"id": "P-API"}
+
+        async def post_c2c_message(self, openid=None, msg_type=0, content=None,
+                                   embed=None, ark=None, message_reference=None, media=None,
+                                   msg_id=None, msg_seq=1, event_id=None, markdown=None,
+                                   keyboard=None):
+            self.calls.append({"openid": openid, "msg_type": msg_type, "content": content})
+            return {"id": "P-API"}
+
+    http = Http()
+    client = SimpleNamespace(api=StrictApi(http))
+
+    r1 = await p._proactive_post(client, True, "G1",
+                                 {"msg_type": 8, "card": {"type": "tuwen", "content": {}},
+                                  "msg_seq": 1})
+    j1 = http.reqs[-1]["json"] if http.reqs else {}
+    check("主动卡片：走 HTTP 直发（不把 card 传给 botpy）",
+          r1.get("id") == "P-HTTP" and "/v2/groups/G1/messages" in http.reqs[-1]["url"]
+          and j1.get("card") and j1.get("group_openid") == "G1" and not client.api.calls,
+          f"{j1} / api={client.api.calls}")
+
+    n = len(http.reqs)
+    r2 = await p._proactive_post(client, True, "G1", {"msg_type": 0, "content": "hi", "msg_seq": 1})
+    check("主动普通文本：仍走 botpy 方法",
+          r2.get("id") == "P-API" and len(http.reqs) == n and client.api.calls, str(client.api.calls))
+
+    await p._proactive_post(client, False, "U1",
+                            {"msg_type": 0, "content": "hi", "msg_seq": 1,
+                             "suggest_prompt": [{"text": "A"}]})
+    j3 = http.reqs[-1]["json"]
+    check("主动建议（C2C）：HTTP 直发带 suggest_prompt",
+          j3.get("suggest_prompt") == [{"text": "A"}] and j3.get("openid") == "U1", str(j3))
+
+    await p._proactive_post(client, True, "G1", {"msg_type": 0, "content": "hi",
+                                                  "msg_seq": 1, "is_wakeup": True})
+    j4 = http.reqs[-1]["json"]
+    check("互动召回：HTTP 直发带 is_wakeup", j4.get("is_wakeup") is True, str(j4))
+
+
 async def main():
     await test_lifecycle_runtime()
     await test_prompt_injection()
@@ -296,6 +361,7 @@ async def main():
     await test_multi_adapter_routing()
     await test_reply_window_real_core()
     await test_chunked_wrapper()
+    await test_proactive_extra_fields()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1

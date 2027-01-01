@@ -5558,6 +5558,28 @@ class QQOfficialGroupBridge(BasePlugin):
             _patched._kira_bridge_orig = orig
             setattr(api, method_name, _patched)
             patched.append((api, method_name, orig))
+    async def _proactive_post(self, client: Any, is_group: bool, target_id: str,
+                              payload: dict) -> Any:
+        """主动消息发送：payload 含 botpy 不认识的字段（card/suggest_prompt/is_wakeup）
+        时用 HTTP 直发（botpy 1.2.x 的 post_*_message 是显式参数，传了会 TypeError）。"""
+        extra = any(k in payload for k in ("card", "suggest_prompt", "is_wakeup"))
+        if extra:
+            api = getattr(client, "api", None) if client is not None else None
+            http = getattr(api, "_http", None) if api is not None else None
+            if http is not None:
+                from botpy.http import Route
+                if is_group:
+                    route = Route("POST", "/v2/groups/{group_openid}/messages",
+                                  group_openid=target_id)
+                    body = {"group_openid": str(target_id), **payload}
+                else:
+                    route = Route("POST", "/v2/users/{openid}/messages", openid=target_id)
+                    body = {"openid": str(target_id), **payload}
+                return await http.request(route, json=body)
+        if is_group:
+            return await client.api.post_group_message(group_openid=target_id, **payload)
+        return await client.api.post_c2c_message(openid=target_id, **payload)
+
     async def _proactive_send(self, adapter, target_id, send_message_obj, is_group):
         client = adapter.get_client()
         if client is None:
@@ -5678,10 +5700,7 @@ class QQOfficialGroupBridge(BasePlugin):
             payload["markdown"] = {"content": content}
             payload["content"] = None
         try:
-            if is_group:
-                result = await client.api.post_group_message(group_openid=target_id, **payload)
-            else:
-                result = await client.api.post_c2c_message(openid=target_id, **payload)
+            result = await self._proactive_post(client, is_group, target_id, payload)
         except Exception as exc:
             try:
                 if is_group and is_mute_error(exc):
@@ -5695,10 +5714,7 @@ class QQOfficialGroupBridge(BasePlugin):
                 try:
                     payload.pop("is_wakeup", None)
                     _wake_used = False
-                    if is_group:
-                        result = await client.api.post_group_message(group_openid=target_id, **payload)
-                    else:
-                        result = await client.api.post_c2c_message(openid=target_id, **payload)
+                    result = await self._proactive_post(client, is_group, target_id, payload)
                     exc = None
                 except Exception as exc3:
                     exc = exc3
@@ -5707,10 +5723,7 @@ class QQOfficialGroupBridge(BasePlugin):
             elif md_text is not None:
                 try:
                     payload = {"msg_type": 0, "content": strip_at_markup(md_text), "msg_seq": 1}
-                    if is_group:
-                        result = await client.api.post_group_message(group_openid=target_id, **payload)
-                    else:
-                        result = await client.api.post_c2c_message(openid=target_id, **payload)
+                    result = await self._proactive_post(client, is_group, target_id, payload)
                     logger.warning(
                         "[QQBOT-BRIDGE] 主动 markdown 发送失败（%s），已退回纯文本并剥掉 @ 标记", exc
                     )
