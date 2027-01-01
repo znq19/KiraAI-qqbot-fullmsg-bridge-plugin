@@ -531,6 +531,57 @@ async def test_nudge_reply_without_anchor():
         await plugin.terminate()
 
 
+
+async def test_proactive_no_duplicate():
+    print("\n[10] 主动消息：超时等不确定失败不重试（防重复）；明确被拒才回退")
+    from rich_content import MarkdownText
+
+    adapter = S.make_adapter()
+    plugin = S.make_plugin(adapter)
+    calls = []
+
+    async def boom(**kw):
+        calls.append(kw)
+        raise TimeoutError("timed out")
+
+    adapter.client.api.post_group_message = boom
+    res = await plugin._proactive_send(adapter, "G1", [MarkdownText("hi")], True)
+    check("主动 md 超时：只请求一次、不退回纯文本重发",
+          len(calls) == 1 and not res.ok, f"calls={len(calls)} ok={getattr(res,'ok',None)}")
+
+    # 明确被拒（304036 无 markdown 权限）→ 回退纯文本（这是预期行为）
+    calls2 = []
+
+    async def reject_md(**kw):
+        calls2.append(kw)
+        if kw.get("msg_type") == 2:
+            raise RuntimeError("304036 no markdown permission")
+        return {"id": "OK1"}
+
+    adapter.client.api.post_group_message = reject_md
+    res2 = await plugin._proactive_send(adapter, "G1", [MarkdownText("hi")], True)
+    check("主动 md 被拒（304036）：回退纯文本一次",
+          len(calls2) == 2 and res2.ok and calls2[-1].get("msg_type") == 0,
+          f"calls={len(calls2)}")
+
+    # 互动召回（is_wakeup）超时 → 不重试
+    calls3 = []
+
+    async def c2c_timeout(**kw):
+        calls3.append(kw)
+        raise TimeoutError("timed out")
+
+    adapter.client.api.post_c2c_message = c2c_timeout
+    adapter.client.api._http = None      # 走 botpy 方法分支（模拟真实 c2c 调用）
+    plugin._dm_last_in["U1"] = time.time()
+    plugin.wakeup_enabled = True
+    from core.chat.message_elements import Text as _Text
+    res3 = await plugin._proactive_send(adapter, "U1", [_Text("hi")], False)
+    check("主动召回超时：只请求一次（不重试）", len(calls3) == 1, f"calls={len(calls3)}")
+    if hasattr(plugin, "terminate"):
+        await plugin.terminate()
+
+
 async def main():
     await test_lifecycle_runtime()
     await test_prompt_injection()
@@ -541,6 +592,7 @@ async def main():
     await test_proactive_extra_fields()
     await test_mute_from_http_guard()
     await test_nudge_reply_without_anchor()
+    await test_proactive_no_duplicate()
     print()
     print(f"PASSED ({PASS})" if not FAIL else f"{FAIL} FAILED (ok={PASS})")
     return 0 if not FAIL else 1

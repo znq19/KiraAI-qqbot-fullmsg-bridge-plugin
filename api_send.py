@@ -65,7 +65,15 @@ MD_REJECT_CODES = ("304036", "40034127", "40034011", "40034008", "40034009",
 
 def looks_like_md_reject(exc: Any) -> bool:
     text = str(exc)
-    return any(code in text for code in MD_REJECT_CODES)
+    if any(code in text for code in MD_REJECT_CODES):
+        return True
+    # 没有错误码、只有平台原文的场合（如 "markdown not allowed"）
+    low = text.lower()
+    if "markdown" in low and any(w in low for w in (
+            "not allowed", "no permission", "permission denied", "not support",
+            "unsupported", "无权限", "不支持")):
+        return True
+    return False
 
 
 class ApiSendPatcher:

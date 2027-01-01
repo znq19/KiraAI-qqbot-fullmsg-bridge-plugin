@@ -131,6 +131,7 @@ from rich_content import (
 )
 from interactions import InteractionBridge
 from api_send import (
+    looks_like_md_reject,
     PENDING_CARD,
     PENDING_KB,
     PENDING_KB_SPEC,
@@ -5872,7 +5873,14 @@ class QQOfficialGroupBridge(BasePlugin):
                         str(target_id))
             except Exception:
                 pass
-            if payload.get("is_wakeup"):
+            # 超时/连接中断等"不确定失败"**不重试**（消息可能已发出 ⇒ 重试会重复）
+            _exc_text = str(exc)
+            _timeout_like = (
+                "Timeout" in type(exc).__name__
+                or "timeout" in _exc_text.lower()
+                or "timed out" in _exc_text.lower()
+            )
+            if payload.get("is_wakeup") and not _timeout_like:
                 # 互动召回被拒 → 去掉 is_wakeup 重试一次（退回普通主动消息）
                 try:
                     payload.pop("is_wakeup", None)
@@ -5883,7 +5891,9 @@ class QQOfficialGroupBridge(BasePlugin):
                     exc = exc3
             if exc is None:
                 pass
-            elif md_text is not None:
+            elif md_text is not None and (
+                    looks_like_md_reject(exc)
+                    or "qqbot-at-everyone" in str(md_text)):
                 try:
                     payload = {"msg_type": 0, "content": strip_at_markup(md_text), "msg_seq": 1}
                     result = await self._proactive_post(client, is_group, target_id, payload)
