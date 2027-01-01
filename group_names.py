@@ -49,15 +49,31 @@ class _NullSem:
         return False
 
 
+class _NoopLogger:
+    def debug(self, *a, **k):
+        pass
+
+    def info(self, *a, **k):
+        pass
+
+    def warning(self, *a, **k):
+        pass
+
+
 class GroupInfoCache:
     """``(adapter, group_openid) -> 群名`` 的有界缓存 + 后台拉取。"""
 
     def __init__(self, path: Optional[str] = None, max_entries: int = _DEFAULT_MAX,
-                 ttl: float = 0.0):
+                 ttl: float = 0.0, fail_retry: float = 0.0):
         self.path = path
         self.max_entries = int(max_entries)
-        #: 回访 TTL（秒）。0 = 只在首次/入群事件时拉一次（默认，最省）
+        #: 回访 TTL（秒）：超过后仍显示旧名字（不丢），但下次消息会**后台刷新一次**。
+        #: 0 = 永不刷新（只在首次/入群事件时拉一次）。
         self.ttl = float(ttl)
+        #: 拉取失败（如 11253）后多久允许再试；0 = 永不再试。
+        #: 主程序默认与 ttl 同值（一天试一次，白名单开通后能自动恢复）。
+        self.fail_retry = float(fail_retry)
+        self._failed_at: dict = {}
         self._names: "OrderedDict[str, tuple]" = OrderedDict()   # key -> (name, ts)
         self._pending: set = set()
         #: 串行门闸（惰性创建：构造时可能还没事件循环）
@@ -80,15 +96,29 @@ class GroupInfoCache:
         return f"{adapter}|{group_id}"
 
     def lookup(self, adapter: str, group_id: str) -> Optional[str]:
-        """取缓存里的群名；没有就返回 None（调用方保持 openid）。"""
+        """取缓存里的群名；没有就返回 None（调用方保持 openid）。
+
+        ★ 过期的名字**仍然返回**（显示上一次知道的真名，不退回 openid）；
+        是否该后台刷新由 `is_stale()` 判断 —— 刷新失败也不会把名字弄丢。
+        """
         item = self._names.get(self._key(adapter, group_id))
         if item is None:
             return None
-        name, ts = item
-        if self.ttl > 0 and time.time() - ts > self.ttl:
-            return None
+        name, _ts = item
         self._names.move_to_end(self._key(adapter, group_id))
         return name
+
+    def is_stale(self, adapter: str, group_id: str) -> bool:
+        """缓存里的群名是否超过 TTL（需要后台刷新一次）。没有缓存返回 False。"""
+        if self.ttl <= 0:
+            return False
+        item = self._names.get(self._key(adapter, group_id))
+        if item is None:
+            return False
+        try:
+            return (time.time() - float(item[1])) > self.ttl
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------ #
     # 写入 / 拉取
@@ -115,15 +145,31 @@ class GroupInfoCache:
         return True
 
     def mark_failed(self, adapter: str, group_id: str) -> None:
-        """标记该群拉取失败（白名单限制）—— 之后不再重试，避免无谓调用。"""
-        self._failed.add(self._key(adapter, group_id))
+        """标记该群拉取失败（白名单限制）—— 之后不再重试，避免无谓调用。
+
+        若配置了 `fail_retry`（>0），到期后会允许再试一次（白名单后来开通能自动恢复）。
+        """
+        key = self._key(adapter, group_id)
+        self._failed.add(key)
+        self._failed_at[key] = time.time()
 
     def has_failed(self, adapter: str, group_id: str) -> bool:
-        return self._key(adapter, group_id) in self._failed
+        key = self._key(adapter, group_id)
+        if key not in self._failed:
+            return False
+        if self.fail_retry > 0:
+            ts = float(self._failed_at.get(key) or 0.0)
+            if ts and (time.time() - ts) > self.fail_retry:
+                self._failed.discard(key)
+                self._failed_at.pop(key, None)
+                return False
+        return True
 
     def clear_failed(self, adapter: str, group_id: str) -> None:
         """清掉"该群拉取失败过"的记忆（接口恢复/测试用）。"""
-        self._failed.discard(self._key(adapter, group_id))
+        key = self._key(adapter, group_id)
+        self._failed.discard(key)
+        self._failed_at.pop(key, None)
 
     def schedule_fetch(self, adapter: Any, adapter_name: str, group_id: str,
                        client: Any, logger: Any, force: bool = False) -> bool:
@@ -133,9 +179,14 @@ class GroupInfoCache:
         """
         if not group_id or client is None:
             return False
-        if not force and (self.lookup(adapter_name, group_id) or
-                          self.has_failed(adapter_name, group_id)):
-            return False
+        if logger is None:
+            logger = _NoopLogger()
+        if not force:
+            if self.has_failed(adapter_name, group_id):
+                return False
+            if (self.lookup(adapter_name, group_id)
+                    and not self.is_stale(adapter_name, group_id)):
+                return False
         key = self._key(adapter_name, group_id)
         if key in self._pending:
             return False

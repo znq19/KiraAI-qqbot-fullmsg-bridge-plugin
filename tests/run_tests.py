@@ -128,7 +128,8 @@ SUITES = ["test_version_bump.py", "test_consistency.py", "test_bridge.py",
           "audit_button_scenarios.py", "audit_generation_parity.py",
           "audit_button_limits_live.py",
           "audit_v170_features.py", "audit_v170_core.py", "audit_nudge_dual.py",
-          "audit_v170_perf.py", "audit_v170_tools_merge.py"]
+          "audit_v170_perf.py", "audit_v170_tools_merge.py",
+          "audit_v170_names_fresh.py"]
 
 # ★ 2026-10-12（rc1 对账）：显式指定 KIRA_CORE 时，**统一把世代也告诉子套件** ——
 #   否则一批套件会按默认值（GEN="2"）去解析核心，出现

@@ -393,6 +393,12 @@
         "type": "switch",
         "default": true,
         "hint": "对齐官方被动回复窗口：群消息 60 分钟 / 5 次（机器人是管理员或群主时 50 次）。核心仍是 300 秒/5 次；核心以后自己改对就自动让位。"
+      },
+      "group_name_ttl_hours": {
+        "name": "group_name_ttl_hours",
+        "type": "integer",
+        "default": 24,
+        "hint": "群名保鲜期（小时）：超过后仍显示旧群名，但下一条群消息会后台刷新一次（群改名自动跟上）；0＝永不刷新。失败后同周期自动重试一次。"
       }
     }
   },
@@ -486,6 +492,12 @@
         "type": "string",
         "default": "",
         "hint": "头像识别的自定义提示词；留空＝跟随框架的图片识别提示词。"
+      },
+      "name_refresh_seconds": {
+        "name": "name_refresh_seconds",
+        "type": "integer",
+        "default": 60,
+        "hint": "按钮点击/成员事件等场景，已知昵称的最短刷新间隔（秒）：间隔到了就用官方用户资料接口刷一次最新昵称；0＝每次都刷。没见过的名字总是立刻查。"
       }
     }
   },

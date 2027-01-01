@@ -178,6 +178,12 @@ class V3Enhancer:
                             _uid = str(_field(_au, "user_openid") or _field(_au, "id") or "")
                             if _uid:
                                 enhancer.plugin._note_inbound_dm(_uid)
+                            # ★ 单聊事件没带 username（旧版/异常）→ 先用官方用户资料接口
+                            #   补一次最新昵称（节流），再交给核心构造事件（核心读通讯录）
+                            _raw_n = _field(_au, "username")
+                            if (_uid and not info
+                                    and not (isinstance(_raw_n, str) and _raw_n.strip())):
+                                await enhancer._refresh_missing_dm_name(_st, _uid)
                         except Exception:
                             pass
                     # C2C 戳一戳不踢「输入中」（它不是"用户在打字"）
@@ -333,9 +339,14 @@ class V3Enhancer:
         adapter_name = str(getattr(getattr(event, "adapter", None), "name", "")
                            or st.get("adapter_name") or "")
         name = self.plugin.group_names.lookup(adapter_name, gid)
-        if not name:
+        try:
+            _stale = bool(name) and self.plugin.group_names.is_stale(adapter_name, gid)
+        except Exception:
+            _stale = False
+        if not name or _stale:
             # ★ 2026-12-31：miss 时立刻排队补拉（对齐 2.x _group_name_for）——
             #   原来只靠 15s 巡检，新群第一条消息可能显示 openid 最多 15 秒。
+            # ★ 2026-01-01：名字超 TTL（群改名）也在这里后台刷新一次（显示先用旧名）。
             try:
                 if getattr(self.plugin, "group_name_enabled", True):
                     adapter = st.get("adapter")
@@ -349,7 +360,8 @@ class V3Enhancer:
                                 "（之前要等 15s 巡检）")
             except Exception:
                 pass
-            return False
+            if not name:
+                return False
         if getattr(group, "group_name", None) != name:
             group.group_name = name
         session = getattr(event, "session", None)
@@ -502,6 +514,35 @@ class V3Enhancer:
         if not uid:
             return
         plugin._typing_kick(adapter, uid, source="ingest")
+
+    async def _refresh_missing_dm_name(self, st: dict, uid: str) -> None:
+        """单聊缺 username 时：用官方用户资料接口（10 QPS）补一次最新昵称（节流）。
+
+        失败静默；成功写入通讯录 ⇒ 核心随后的 `parser.nickname()` 就能读到最新名字。
+        """
+        try:
+            plugin = self.plugin
+            adapter = st.get("adapter")
+            client = adapter.get_client() if adapter is not None else None
+            if client is None or not uid:
+                return
+            key = (st.get("adapter_name", ""), str(uid))
+            now = time.monotonic()
+            last = float(getattr(plugin, "_name_refresh_at", {}).get(key, 0.0) or 0.0)
+            throttle = float(getattr(plugin, "name_refresh_seconds", 60.0) or 0.0)
+            if throttle > 0 and (now - last) < throttle:
+                return
+            try:
+                plugin._name_refresh_at[key] = now
+                while len(plugin._name_refresh_at) > 2048:
+                    plugin._name_refresh_at.pop(next(iter(plugin._name_refresh_at)))
+            except Exception:
+                pass
+            name = await plugin._fetch_user_name(client, str(uid), timeout=0.8)
+            if name:
+                plugin.identities.remember(st.get("adapter_name", ""), "dm", str(uid), name)
+        except Exception:
+            pass
 
     def _learn_nickname(self, st, message: Any = None, is_group: bool = True) -> None:
         """从原始 payload 里学 **username**（绝不学 member_nickname）。"""

@@ -123,6 +123,7 @@ websocket 回调最外层就被丢掉了 —— 报错是它唯一的痕迹。
 | `self_openid` | 空 | 通常留空＝全自动。只有自动识别猜错时才把它钉死 |
 | `backfill_session_titles` | 开 | 把**已存在**会话的名字补成中文（只改「名字还是乱码」的，你手动改过名的一律不碰）。群聊走群名，私聊只在「本机器人认得这个人」时补昵称 |
 | `group_name_enabled` | 开 | 后台把会话标题从群 OpenID 换成中文群名。该接口是**白名单（内邀）**，拿不到就自动降级为 OpenID（只提示一次），**用户不需要在 QQ 那边做任何设置** |
+| `group_name_ttl_hours` | 24 | **群名保鲜期（小时）**：超过后仍显示旧群名，下一条群消息后台刷新一次（群改名自动跟上）；0＝不刷新。刷新失败后同周期再试一次（白名单后来开通能自动恢复） |
 | `markdown_enabled` | 开 | 注册 `<markdown>` 标签，让模型能发富文本（官方 2026-04-23 起自定义 markdown 对所有机器人开放，无需申请模板） |
 | `keyboard_enabled` | 开 | 注册 `<keyboard>` 标签，让模型能在消息下挂内联按钮 |
 | `interaction_enabled` | 开 | 接收按钮点击（INTERACTION_CREATE）：**3 秒内回执** + 转成消息给模型 |
@@ -198,6 +199,7 @@ QQ 官方适配器**两版都原生实现上传**（2.x `qq_official.py:_upload_
 | `member_query_enabled` | 开 | 允许 `get_qq_user_info` 的 `keyword` 按昵称 / 身份编号在本群成员里搜（只含发过言/被 @/被引用的成员） |
 | `member_notice_enabled` | 开 | **成员加入/退出**作为 System 消息告诉模型（需 `extra_intents`）。这两个事件官方文档未要求管理员权限 |
 | `receive_files` | 开 | `read_qq_attached_file`：用户发来的文本类文件按需读取。图片/语音/视频核心已能直接看，不受此开关影响 |
+| `name_refresh_seconds` | 60 | **昵称刷新间隔（秒）**：按钮点击/成员事件里已知的名字按此间隔用官方用户资料接口刷新（0＝每次都刷；没见过的名字总是立刻查） |
 
 ### 群管理（需机器人是群管理员，默认全关）
 
@@ -641,6 +643,7 @@ KIRA_CORE=/path/to/kira_fw BOTPY_PATH=/path/to/botpy python3 tests/smoke_real_co
 - **群昵称**：`author.member_nickname` 填进 `sender.group_nickname`（独立字段，不覆盖 `nickname`）。
 - **群名 miss 即拉**：3.x 新群首条消息不再等 15 秒巡检，立刻排队补拉。
 - **工具合并（15 → 7）**：`get_qq_group_info`（群信息+公告+机器人群内状态）、`get_qq_user_info`（用户资料+按名字搜人）、`manage_qq_group_admin`（禁言/名册/踢人/黑名单/加群申请 12 个 action，细项开关改为 action 级门禁）；`qq_button` 用 `target` 统一 4 个定位参数；`<suggest>` 并入 `<markdown suggest="A|B|C">`；标签描述压缩；工具描述去掉"无需管理员/官方拿不到…"等冗余与错误码，`recall_qq_msg` 修正「qqo- 展示 id 也能用」；补上 `admin_recall_others` 门禁（确认是他人消息且未开启时拒绝）。
+- **名字保鲜**：按钮点击者/成员事件/生命周期事件的名字改用官方用户资料接口（10 QPS）刷新，已知名字按 `name_refresh_seconds` 节流；群名按 `group_name_ttl_hours` 后台刷新（过期仍显示旧名，失败不丢名）。
 - **修复**：撤回新错误码 40064009/40064010；多适配器 `V3Enhancer` 状态串号与 `publish_synthetic_event` 投错适配器；C2C 戳一戳不再误触发「输入中」。
 
 </details>

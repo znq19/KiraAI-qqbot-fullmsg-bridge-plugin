@@ -219,6 +219,16 @@ class IdentityStore:
         self._dirty = True
         return True
 
+    def remember_role(self, adapter: str, uid: str, role: str, group_id: str = "") -> bool:
+        """公开的"记角色"入口（成员详情接口返回 member_role 时用；按群存）。"""
+        if not uid or not role:
+            return False
+        try:
+            return bool(self._remember_role(str(adapter), str(uid), str(role),
+                                            str(group_id or "")))
+        except Exception:
+            return False
+
     def is_self(self, adapter: str, uid: str) -> bool:
         """这个 uid 是不是机器人自己（由 mentions 的 is_you 学到）。"""
         return self._key(adapter, str(uid)) in self._selfs

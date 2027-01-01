@@ -647,6 +647,12 @@ class QQOfficialGroupBridge(BasePlugin):
         self.pinned_self_openid = str(basic.get("self_openid", "") or "").strip()
         # ---- 新增：群名 / markdown / 键盘 / 互动 / 群管理工具（默认全开） ----
         self.group_name_enabled = bool(basic.get("group_name_enabled", True))
+        try:
+            self.group_name_ttl_hours = float(basic.get("group_name_ttl_hours", 24) or 0)
+        except (TypeError, ValueError):
+            self.group_name_ttl_hours = 24.0
+        if not (0.0 <= self.group_name_ttl_hours <= 720.0):
+            self.group_name_ttl_hours = 24.0
         #: 把**已存在**会话的名字也补成中文（只改名字仍是 openid 的）
         self.backfill_session_titles = bool(basic.get("backfill_session_titles", True))
         self.markdown_enabled = bool(basic.get("markdown_enabled", True))
@@ -745,6 +751,14 @@ class QQOfficialGroupBridge(BasePlugin):
         self.join_request_notice_enabled = bool(
             admin.get("admin_join_request_notice", False))
         self.receive_files = bool(member.get("receive_files", True))
+        #: 名字刷新最短间隔（秒）：按钮点击/成员事件等合成事件里，已知名字多久去官方
+        #: 用户资料接口刷一次（0 = 每次都刷；名字永远以最新为准）。
+        try:
+            self.name_refresh_seconds = float(member.get("name_refresh_seconds", 60) or 0)
+        except (TypeError, ValueError):
+            self.name_refresh_seconds = 60.0
+        if not (0.0 <= self.name_refresh_seconds <= 3600.0):
+            self.name_refresh_seconds = 60.0
         # ---- v1.7.0：用户资料 / 群公告 / 头像识别（都无需权限，默认开）----
         self.user_info_enabled = bool(member.get("user_info_enabled", True))
         self.group_announce_enabled = bool(member.get("group_announce_enabled", True))
@@ -951,7 +965,9 @@ class QQOfficialGroupBridge(BasePlugin):
         self.profiles: dict = {}
         #: 群名缓存（白名单接口，失败自动降级）
         self.group_names = GroupInfoCache(
-            path=_group_names_path() if self.group_name_enabled else None
+            path=_group_names_path() if self.group_name_enabled else None,
+            ttl=max(0.0, self.group_name_ttl_hours * 3600.0),
+            fail_retry=max(0.0, self.group_name_ttl_hours * 3600.0),
         )
         #: 私聊流式消息管理器（官方能力；关掉后行为与从前完全一致）
         self.c2c_stream = C2CStreamManager(
@@ -975,6 +991,10 @@ class QQOfficialGroupBridge(BasePlugin):
         self._group_roles: dict = {}
         #: 私聊最近一次入站时间（互动召回窗口判定用）
         self._dm_last_in: dict = {}
+        #: 名字刷新时间戳：(adapter, uid) -> monotonic（防按钮连点刷接口）
+        self._name_refresh_at: dict = {}
+        #: 最近一次成员详情接口返回的角色（group_id, member_id, role）
+        self._last_member_role = None
         #: 互动召回已用周期：(target, bucket) -> ts
         self._wakeup_used: dict = {}
         #: 用户主动消息开关缓存：openid -> bool（C2C_MSG_RECEIVE/REJECT 事件）
@@ -1233,7 +1253,7 @@ class QQOfficialGroupBridge(BasePlugin):
         name = data.get("username") or data.get("nickname")
         role = data.get("member_role")
         if role and str(role) in ("owner", "admin", "member"):
-            self.pending_roles_click = getattr(self, "pending_roles_click", {})
+            self._last_member_role = (str(group_id), str(member_id), str(role))
         return str(name).strip() if isinstance(name, str) and name.strip() else None
 
     async def learn_peer_names(self, client, *, is_group: bool, target_id: str,
@@ -1262,25 +1282,52 @@ class QQOfficialGroupBridge(BasePlugin):
             if adapter is None:
                 return
             _kname = str(getattr(getattr(adapter, "info", None), "name", "") or adapter_name)
-            if is_group and target_id and not self.group_names.lookup(adapter_name, str(target_id)):
-                self.group_names.schedule_fetch(adapter, adapter_name, str(target_id),
-                                                client, logger)
-            if not sender_id:
+            if is_group and target_id:
+                _gid = str(target_id)
+                if (not self.group_names.lookup(adapter_name, _gid)
+                        or self.group_names.is_stale(adapter_name, _gid)):
+                    self.group_names.schedule_fetch(adapter, adapter_name, _gid,
+                                                    client, logger)
+            if not sender_id or self._is_non_user_uid(sender_id):
                 return
+            uid = str(sender_id)
             scope = "gm" if is_group else "dm"
-            if self.identities.remember(_kname, scope, str(sender_id), None):
-                return                       # 通讯录里已有真名 ⇒ 不必查
-            # ① 官方「获取用户基本信息」接口（10 QPS，不需要群/内邀）
-            name = await self._fetch_user_name(client, str(sender_id), timeout=timeout)
+            existing = self.identities.remember(_kname, scope, uid, None)
+            # ★ 已知名字也要"保鲜"：按 name_refresh_seconds 节流，去官方用户资料接口
+            #   刷一次（每次点击/成员事件都刷最新昵称；0 = 每次都刷）。
+            now = time.monotonic()
+            key = (_kname, uid)
+            last = float(self._name_refresh_at.get(key, 0.0) or 0.0)
+            throttle = float(getattr(self, "name_refresh_seconds", 60.0) or 0.0)
+            if existing and throttle > 0 and (now - last) < throttle:
+                return
+            try:
+                self._name_refresh_at[key] = now
+                while len(self._name_refresh_at) > 2048:
+                    self._name_refresh_at.pop(next(iter(self._name_refresh_at)))
+            except Exception:
+                pass
+            # ① 官方「获取用户基本信息」接口（10 QPS，不需要群/内邀；始终是最新昵称）
+            name = await self._fetch_user_name(client, uid, timeout=timeout)
             src = "用户资料接口"
-            if not name and is_group:
+            if not name and not existing and is_group:
                 # ② 内邀的群成员详情接口（有权限才通）
-                name = await self._fetch_member_name(client, str(target_id), str(sender_id),
+                self._last_member_role = None
+                name = await self._fetch_member_name(client, str(target_id), uid,
                                                      timeout=timeout)
                 src = "成员详情接口"
+                try:
+                    if self._last_member_role:
+                        _g, _m, _role = self._last_member_role
+                        if _m == uid:
+                            self.identities.remember_role(
+                                _kname, uid, _role, str(target_id))
+                except Exception:
+                    pass
             if name:
-                self.identities.remember(_kname, scope, str(sender_id), name)
-                logger.info("[QQBOT-BRIDGE] 真名已查到：%s（%s）", name, src)
+                self.identities.remember(_kname, scope, uid, name)
+                if name != existing:
+                    logger.info("[QQBOT-BRIDGE] 真名已查到/更新：%s（%s）", name, src)
         except Exception as exc:              # noqa: BLE001
             logger.debug("[QQBOT-BRIDGE] learn_peer_names 异常（忽略）: %s", exc)
 
@@ -3739,7 +3786,9 @@ class QQOfficialGroupBridge(BasePlugin):
         #   ② 用一个**跨调用共享的**信号量把实际请求串起来 + 每个之间留间隔，
         #      避免「刚装插件时一次把几十个群全打出去」撞限流。
         todo = [g for g in sorted(candidates)
-                if not (self.group_names.lookup(name, g) or self.group_names.has_failed(name, g))]
+                if not self.group_names.has_failed(name, g)
+                and not (self.group_names.lookup(name, g)
+                         and not self.group_names.is_stale(name, g))]
         if not todo:
             return
         batch = todo[: self._PREFETCH_BATCH]
@@ -4680,13 +4729,13 @@ class QQOfficialGroupBridge(BasePlugin):
         if not self.group_name_enabled or not group_id:
             return str(group_id)
         cached = self.group_names.lookup(adapter_name, str(group_id))
-        if cached:
+        if cached and not self.group_names.is_stale(adapter_name, str(group_id)):
             return cached
         try:
             self.group_names.schedule_fetch(adapter, adapter_name, str(group_id), client, logger)
         except Exception as exc:
             logger.debug("[QQBOT-BRIDGE] 排队群名拉取失败: %s", exc)
-        return str(group_id)
+        return cached or str(group_id)
 
     # ------------------------------------------------------------------ #
     # 成员事件（1<<24）：成员进出 / 加群申请
@@ -4725,12 +4774,22 @@ class QQOfficialGroupBridge(BasePlugin):
         elif not self.member_notice_enabled:
             return
         body = normalize_body(payload) or {}
+        group_id = str(body.get("group_openid") or "")
+        member_id = str(body.get("member_openid") or body.get("op_member_openid") or "")
+        # ★ 首次见到的人（进群/申请）用官方用户资料接口补真名（最新、10 QPS；
+        #   未知才查，已知名字按 name_refresh_seconds 保鲜）
+        try:
+            if member_id and not self._is_non_user_uid(member_id):
+                await self.learn_peer_names(
+                    adapter.get_client() if adapter is not None else None,
+                    is_group=bool(group_id), target_id=group_id or name,
+                    sender_id=member_id, timeout=0.8)
+        except Exception:
+            pass
         text = describe_member_event(event_name, body, self.group_names, name,
                                      identities=self.identities)
         if not text:
             return
-        group_id = str(body.get("group_openid") or "")
-        member_id = str(body.get("member_openid") or body.get("op_member_openid") or "")
         self._member_events += 1
         if self._member_events <= 3:
             logger.info("[QQBOT-BRIDGE] 成员事件 #%d：%s", self._member_events, text)
@@ -4758,6 +4817,21 @@ class QQOfficialGroupBridge(BasePlugin):
         if not self.enabled or not self.lifecycle_notice_enabled:
             return
         body = lifecycle_body_of(payload)
+        # ★ 相关成员/操作者用官方用户资料接口补真名（最新；已知名字按节流保鲜）
+        try:
+            _gid = str(body.get("group_openid") or "")
+            _uids = []
+            for _k in ("member_openid", "op_member_openid", "openid"):
+                _u = str(body.get(_k) or "")
+                if _u and _u not in _uids and not self._is_non_user_uid(_u):
+                    _uids.append(_u)
+            _client = adapter.get_client() if adapter is not None else None
+            for _u in _uids[:2]:
+                await self.learn_peer_names(
+                    _client, is_group=bool(_gid), target_id=_gid or _u,
+                    sender_id=_u, timeout=0.8)
+        except Exception:
+            pass
         info = describe_lifecycle_event(
             event_name, body, identities=self.identities,
             adapter_name=name, group_names=self.group_names)
