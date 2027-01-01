@@ -1,9 +1,9 @@
-"""按钮点击「策略层」—— 限次 / 限人 / 截止 / 计数 / 查账（插件侧实现）。
+"""按钮点击「策略层」—— 限次 / 限人 / 截止 / 计数 / 查看（插件侧实现）。
 
 为什么需要它
 ------------
 官方 `action.click_limit` **已弃用**（默认不限）⇒ 平台不提供任何次数限制；
-但**每次点击都会推给我们**（INTERACTION_CREATE）⇒ 限制、计数、截止、查账
+但**每次点击都会推给我们**（INTERACTION_CREATE）⇒ 限制、计数、截止、查看
 只能在插件侧做，而且只有插件侧做得成。
 
 声明（两个入口，都会在**发送前剥离**，平台永远看不到）
@@ -21,11 +21,11 @@
    * `until`     绝对截止时刻 `HH:MM`（早于当前时间则视为次日）或 ISO 串
    * `cooldown`  同一人多少秒内的连点只算一次（不计入次数）
    * `deliver`   `all`（**默认**：每次有效点击都告诉模型，与旧版一致）/
-                 `last`（只在截止那一次告诉）/ `off`（都不告诉，模型自己查账）
+                 `last`（只在截止那一次告诉）/ `off`（都不告诉，模型自己查看）
    * `hard`      超额/过期**不再转给模型**（默认取全局配置，全局默认 1=硬）
    * `notify`    截止时给**用户**发一条机械文案（默认关；机械文案一向不推荐）
    * `notify_text` 自定义文案
-   * `label`     给模型看的按钮名（查账/汇总用）
+   * `label`     给模型看的按钮名（查看/汇总用）
    * `scope`     `each`（默认：**每个按钮各算各的**，一排按钮互不吃名额）/
                  `all`（整条键盘共用一个额度）
 
@@ -216,7 +216,7 @@ def split_keyboard_declaration(payload: Dict[str, Any], attrs: Dict[str, Any]) -
 
 
 class ButtonPolicyStore:
-    """策略账本：注册 → 计数判定 → 查账。全部内存操作 + 原子落盘。"""
+    """策略记录：注册 → 计数判定 → 查看。全部内存操作 + 原子落盘。"""
 
     FORMAT = 1
 
@@ -298,7 +298,7 @@ class ButtonPolicyStore:
             "buttons": merged.get("buttons") or {},
             #: 本条消息里**所有**按钮 id（兜底匹配用；含没写逐按钮策略的）
             "button_ids": [str(b) for b in (button_ids or []) if str(b)],
-            #: 会话标签（群名 / "私聊"）—— 查账时展示，用来**区分**不同会话
+            #: 会话标签（群名 / "私聊"）—— 查看时展示，用来**区分**不同会话
             "session": str(session_label or ""),
             "total": 0,
             "users": {},
@@ -306,7 +306,7 @@ class ButtonPolicyStore:
             "closed": False,
             "closed_reason": "",
             "closed_at": 0.0,
-            #: 超额/过期/重复而未计入的点击次数（**记账但不计数**，查账能看到）
+            #: 超额/过期/重复而未计入的点击次数（**记录但不计数**，查看能看到）
             "overflow": 0,
             #: 被连点保护挡下的次数（单独一列，别混进超额）
             "cooldown_hits": 0,
@@ -468,7 +468,7 @@ class ButtonPolicyStore:
                     pass
         bucket["total"] = int(bucket.get("total") or 0) + 1
         if bucket is not pol:
-            # 汇总层（查账用）：总量与名单
+            # 汇总层（查看用）：总量与名单
             agg_users = pol.setdefault("users", {})
             arec = agg_users.get(uid)
             if arec:
@@ -504,7 +504,7 @@ class ButtonPolicyStore:
         * 默认 `all`：每次**有效**点击都转给模型（与旧版行为一致）；
         * `last`：只在"触发截止的那一次"转（**用户显式选择**才用）；
           若该策略没有任何全局结束点（无 max、无截止）⇒ 退成 `all`；
-        * `off`：一次都不转（模型用查账工具自己看）。
+        * `off`：一次都不转（模型用查看工具自己看）。
         """
         mode = str(pol.get("deliver") or "all")
         if mode == "last" and not int(pol.get("max") or 0) and not float(pol.get("until") or 0):
@@ -524,7 +524,7 @@ class ButtonPolicyStore:
         verdict["user_count"] = int(rec[0]) if rec else 0
         verdict["closed"] = bool(pol.get("closed")) or bool(b.get("closed"))
 
-        # ★ 被拒的点击也**记账**（2026-10-11 用户问：超额的点击账里没记吗？）
+        # ★ 被拒的点击也**记录**（2026-10-11 用户问：超额的点击记录里没记吗？）
         #   收口在这里 ⇒ 所有拒绝分支（过期/满额/重复/超每人/连点）都不会漏。
         try:
             _reason = str(verdict.get("reason") or "")
@@ -616,7 +616,7 @@ class ButtonPolicyStore:
         return True
 
     # ------------------------------------------------------------------ #
-    # 查账
+    # 查看
     # ------------------------------------------------------------------ #
     def list_for(self, sid: str, *, active_only: bool = False,
                  now: Optional[float] = None, all_sessions: bool = False) -> List[dict]:
@@ -636,14 +636,14 @@ class ButtonPolicyStore:
              label: str = "", *, now: Optional[float] = None,
              scope: str = "session", sid_prefix: str = "",
              ref: str = "") -> Tuple[Optional[dict], List[dict]]:
-        """按"会话 + 按钮/消息/名字"定位**对应那一本账**。
+        """按"会话 + 按钮/消息/名字"定位**对应那一条记录**。
 
         返回 ``(命中, 候选列表)``：唯一命中就给策略；否则给候选让模型自己挑。
 
         ★ 会话是**区分**而非隔离（2026-10-11 用户澄清）：
           * `scope="session"`（默认）：优先在当前会话里找（最常见、最不容易搞错）；
           * `scope="all"`：跨会话查找 —— **当前会话的排前面**，其余带上会话标签，
-            模型一眼能看出"这本账属于哪个群/哪次私聊"。
+            模型一眼能看出"这条记录属于哪个群/哪次私聊"。
         """
         now = now if now is not None else time.time()
         if message_id:
@@ -653,7 +653,7 @@ class ButtonPolicyStore:
         cands = self.list_for(sid, now=now)
         _ref = str(ref or "").strip().lstrip("#")
         if _ref:
-            # 按**账本编号**（查账里显示的 #N）精确定位到那一条
+            # 按**记录编号**（查看里显示的 #N）精确定位到那一条
             _all = self.list_for("", now=now, all_sessions=True)
             _hit = [p for p in _all
                     if str(p.get("key") or "").rsplit("|", 1)[-1] == _ref]
@@ -681,7 +681,7 @@ class ButtonPolicyStore:
 
     def stats(self, pol: dict, *, names: Optional[Dict[str, str]] = None,
               limit: int = 20) -> Dict[str, Any]:
-        """把一本账整理成"给模型看"的结构（名字由调用方解析）。"""
+        """把一条记录整理成"给模型看"的结构（名字由调用方解析）。"""
         users = pol.get("users") or {}
         rows = []
         for uid, rec in users.items():
@@ -730,7 +730,7 @@ class ButtonPolicyStore:
             _eff_closed = bool(pol.get("closed"))
             _partial = False
             _eff_reason = pol.get("closed_reason") or ""
-        # ★ 到点但巡检还没跑到时，查账也必须认「已过期」（用户实测：别的类型也一样）
+        # ★ 到点但巡检还没跑到时，查看也必须认「已过期」（用户实测：别的类型也一样）
         _until_s = float(pol.get("until") or 0)
         if _until_s and time.time() > _until_s and not _eff_closed:
             _eff_closed = True
@@ -810,7 +810,7 @@ class ButtonPolicyStore:
                 self._by_token[str(tok)] = pol["key"]
 
     def _trim(self) -> None:
-        """超上限时**优先清掉已截止/已过期**的旧账，尽量别动正在进行的按钮。"""
+        """超上限时**优先清掉已截止/已过期**的旧记录，尽量别动正在进行的按钮。"""
         if len(self._pol) <= self.max_entries:
             return
         now = time.time()
@@ -1047,7 +1047,7 @@ def render_stats_text(st: Dict[str, Any], *, now: Optional[float] = None,
         _prefix = ""
     #: 键只显示「短会话 id|序号」——完整的 sid 在结构化字段里，文本里省 token
     _seq = st.get("seq") or 0
-    head = f"【按钮账】{_prefix}{label}（#{_seq}）" if _seq else f"【按钮账】{_prefix}{label}"
+    head = f"【按钮】{_prefix}{label}（#{_seq}）" if _seq else f"【按钮】{_prefix}{label}"
     bits = [f"已点 {st.get('total', 0)} 次"]
     if st.get("max"):
         bits.append(f"名额 {st['total']}/{st['max']}，剩 {st.get('remaining', 0)}")

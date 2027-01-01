@@ -373,7 +373,9 @@ def test_suggest_fold():
           types_ == ["MarkdownText", "SuggestMarker"], str(types_))
     out2 = asyncio.new_event_loop().run_until_complete(t.handle("你好"))
     check("无 suggest 属性只产出 MarkdownText", [type(x).__name__ for x in out2] == ["MarkdownText"])
-    check("SUGGEST_HINT 文案存在且短", "suggest" in R.SUGGEST_HINT and len(R.SUGGEST_HINT) < 60,
+    check("SUGGEST_HINT 文案存在且短（含“只在最后一条有效”）",
+          "suggest" in R.SUGGEST_HINT and len(R.SUGGEST_HINT) < 120
+          and "最后一条" in R.SUGGEST_HINT,
           R.SUGGEST_HINT)
     check("不再有独立 SuggestTag 类", not hasattr(bridge_main, "SuggestTag"))
 
@@ -459,7 +461,7 @@ def test_budget():
         ensure_ascii=False)) for t in tools)
     check("7 个工具 schema 总字符 < 4500", total < 4500, str(total))
     tags = len(R.MARKDOWN_TAG_DESCRIPTION) + len(R.KEYBOARD_TAG_DESCRIPTION) + len(R.CARD_TAG_DESCRIPTION)
-    check("标签描述总字符 < 1200（不含 suggest 提示）", tags < 1200, str(tags))
+    check("标签描述总字符 < 1350（不含 suggest 提示，含 keyboard JSON 示例）", tags < 1350, str(tags))
     print(f"   工具 {len(tools)} 个 / {total} 字符；标签 {tags} 字符")
 
 

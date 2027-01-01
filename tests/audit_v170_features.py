@@ -388,6 +388,77 @@ def test_api_send_extras():
         A.PENDING_CARD.reset(tok)
     check("卡片遇网络/平台异常：原样抛出、不重复发纯文本",
           _raised and len(boom.calls) == 1, f"raised={_raised} calls={len(boom.calls)}")
+
+    # 图片转存失败（50035007 / 文案"图片转存失败"）：自行转存失败 → 回退纯文本+链接
+    import md_media as MDM
+
+    class TransferOrig:
+        def __init__(self):
+            self.calls = []
+
+        async def __call__(self, *args, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs.get("card"):
+                raise RuntimeError("图片转存失败，请稍后重试")
+            return {"id": "TXT-OK"}
+
+    _old_upload = MDM.upload_remote_to_public_url
+    _calls_rehost = []
+
+    async def _rehost_none(client, target, is_group, url, logger=None, timeout=30.0):
+        _calls_rehost.append(url)
+        return None
+
+    MDM.upload_remote_to_public_url = _rehost_none
+    tr = TransferOrig()
+    tok = A.PENDING_CARD.set({"type": "tuwen", "content": {
+        "title": "T", "description": "D", "url": "https://x.y",
+        "pic_url": "https://img.example/a.png"}})
+    try:
+        asyncio.get_event_loop().run_until_complete(
+            patcher._send(None, tr, True, {}, _client=object(), group_openid="G1",
+                          content="x", msg_type=0))
+    finally:
+        A.PENDING_CARD.reset(tok)
+        MDM.upload_remote_to_public_url = _old_upload
+    check("卡片图片转存失败：试过自行转存 → 失败后回退纯文本+链接",
+          _calls_rehost == ["https://img.example/a.png"]
+          and len(tr.calls) == 2 and tr.calls[-1].get("msg_type") == 0
+          and "https://x.y" in str(tr.calls[-1].get("content")),
+          f"rehost={_calls_rehost} calls={len(tr.calls)}")
+
+    # 自行转存成功 → 用新 pic_url 重发卡片（不回退纯文本）
+    class TransferThenOk:
+        def __init__(self):
+            self.calls = []
+
+        async def __call__(self, *args, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                raise RuntimeError("图片转存失败，请稍后重试")
+            return {"id": "CARD-OK"}
+
+    async def _rehost_ok(client, target, is_group, url, logger=None, timeout=30.0):
+        return "https://cos.example/new.png"
+
+    MDM.upload_remote_to_public_url = _rehost_ok
+    tr2 = TransferThenOk()
+    tok = A.PENDING_CARD.set({"type": "tuwen", "content": {
+        "title": "T", "description": "D", "url": "https://x.y",
+        "pic_url": "https://img.example/a.png"}})
+    try:
+        res2 = asyncio.get_event_loop().run_until_complete(
+            patcher._send(None, tr2, True, {}, _client=object(), group_openid="G1",
+                          content="x", msg_type=0))
+    finally:
+        A.PENDING_CARD.reset(tok)
+        MDM.upload_remote_to_public_url = _old_upload
+    got2 = tr2.calls[-1] if tr2.calls else {}
+    check("卡片图片转存失败：自行转存成功 → 用新地址重发卡片",
+          len(tr2.calls) == 2 and got2.get("msg_type") == 8
+          and (got2.get("card") or {}).get("content", {}).get("pic_url")
+          == "https://cos.example/new.png" and res2.get("id") == "CARD-OK",
+          str(got2)[:160])
     # 建议：只 C2C
     orig2 = FakeOrig()
     tok = A.PENDING_SUGGEST.set(["聊聊天气", "长" * 30, "看书"])

@@ -311,27 +311,61 @@ class ApiSendPatcher:
             try:
                 result = await _do_send(kwargs)
             except Exception as exc:
+                _ce = str(exc)
+                _transfer_fail = (("转存失败" in _ce) or ("50035007" in _ce)
+                                  or ("40034004" in _ce))
+                _card_reject = _transfer_fail or any(code in _ce for code in (
+                    "304061", "22006", "340069", "304004"))
                 # 只有"卡片被平台拒绝"这类明确错误才回退；其它异常（网络超时等）
                 # 必须原样抛出 —— 否则可能把"已经发出去但响应失败"的卡片再发一遍纯文本。
-                if not any(code in str(exc) for code in (
-                        "304061", "22006", "340069", "304004")):
+                if not _card_reject:
                     raise
-                # 卡片被拒（如链接/pic 不合法）→ 退回纯文本 + 链接，绝不丢消息
-                try:
-                    cc = card.get("content") or {}
-                    fallback_text = "\n".join(
-                        str(x) for x in (cc.get("title"), cc.get("description"),
-                                         cc.get("url")) if x)
-                    fb = dict(kwargs)
-                    fb.pop("card", None)
-                    fb["msg_type"] = 0
-                    fb["content"] = fallback_text or "[card]"
-                    self.logger.warning(
-                        "[QQBOT-BRIDGE] 图文卡片发送失败（%s），已退回纯文本+链接",
-                        str(exc)[:120])
-                    result = await _do_send(fb)
-                except Exception:
-                    raise exc
+                _retried = None
+                if _transfer_fail:
+                    # 图片转存失败：先试一次"我们自己转存 pic_url"（下载→上传到 QQ 的
+                    # COS），成功就用新地址重发卡片（平台拉 QQ 自己的 COS 必然成功）。
+                    try:
+                        _cc = card.get("content") or {}
+                        _pic = str(_cc.get("pic_url") or "").strip()
+                        if _pic and _client is not None and target:
+                            from md_media import upload_remote_to_public_url
+                            _new_pic = await upload_remote_to_public_url(
+                                _client, target, is_group, _pic,
+                                logger=self.logger, timeout=10.0)
+                            if _new_pic:
+                                _card2 = dict(card)
+                                _cc2 = dict(_cc)
+                                _cc2["pic_url"] = _new_pic
+                                _card2["content"] = _cc2
+                                _kw2 = dict(kwargs)
+                                _kw2["card"] = _card2
+                                self.logger.info(
+                                    "[QQBOT-BRIDGE] 卡片图片转存失败，已改用自己转存的地址重发卡片")
+                                _retried = await _do_send(_kw2)
+                                card = _card2
+                    except Exception as _exc2:
+                        self.logger.debug(
+                            "[QQBOT-BRIDGE] 卡片图片自行转存失败（走纯文本回退）: %s",
+                            str(_exc2)[:120])
+                if _retried is not None:
+                    result = _retried
+                else:
+                    # 卡片被拒（如链接/pic 不合法/图片拉不到）→ 退回纯文本 + 链接，绝不丢消息
+                    try:
+                        cc = card.get("content") or {}
+                        fallback_text = "\n".join(
+                            str(x) for x in (cc.get("title"), cc.get("description"),
+                                             cc.get("url")) if x)
+                        fb = dict(kwargs)
+                        fb.pop("card", None)
+                        fb["msg_type"] = 0
+                        fb["content"] = fallback_text or "[card]"
+                        self.logger.warning(
+                            "[QQBOT-BRIDGE] 图文卡片发送失败（%s），已退回纯文本+链接",
+                            _ce[:120])
+                        result = await _do_send(fb)
+                    except Exception:
+                        raise exc
             # 记住自己发的卡片消息（撤回门禁 / 引用识别）
             try:
                 sent_id = result.get("id") if isinstance(result, dict) else None
@@ -446,7 +480,7 @@ class ApiSendPatcher:
             pass
 
         # ★★ v1.6.32：按钮策略声明（标签属性 / JSON 里的 kirai）随载荷藏着，
-        #   在这里取出来登记成账本，**然后从载荷里删掉** —— 平台永远看不到它。
+        #   在这里取出来登记成记录，**然后从载荷里删掉** —— 平台永远看不到它。
         #   同时做一次深度兜底清理：任何残留的 kirai 键都不许进入出站报文。
         _policy_key = None
         if isinstance(keyboard, dict):
