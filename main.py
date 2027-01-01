@@ -124,7 +124,6 @@ from rich_content import (
     MARKDOWN_TAG_DESCRIPTION,
     SuggestMarker,
     SUGGEST_HINT,
-    split_markdown_and_keyboard,
     split_outgoing_markers,
     validate_card,
     validate_keyboard,
