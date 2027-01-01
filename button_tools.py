@@ -1,4 +1,4 @@
-"""按钮「账本」工具（v1.6.37：**四个合一**，用 `action` 传参）。
+"""按钮「记录」工具（v1.6.37：**四个合一**，用 `action` 传参）。
 
 设计取舍（用户要求：省 token + 描述精简但语义完整）
 --------------------------------------------------
@@ -6,12 +6,12 @@
 提示词（agent loop 多步时成倍放大）⇒ 合并成一个 `qq_button`：
 一次 700 字符左右，**省掉约 2/3**，且动作语义集中、模型更不易选错工具。
 
-定位规则（"查对应账"）
+定位规则（"查对应记录"）
 --------------------
 优先 `message_id`（精确到某一条消息），其次 `label`（活动名），再 `button_id`；
 **命中不唯一时绝不乱猜** —— 返回候选列表让模型自己选（再次调用时带上 label 即可）。
 
-本模块只读内存账本（O(1)），不发网络请求、不写盘（落盘由插件巡检负责）。
+本模块只读内存记录（O(1)），不发网络请求、不写盘（落盘由插件巡检负责）。
 """
 
 from __future__ import annotations
@@ -49,11 +49,11 @@ _SELECTORS = {
 
 
 class QQButtonTool(BaseTool):
-    """按钮账本：查账 / 截止 / 重开 / 加名额（一个工具，`action` 传参）。"""
+    """按钮管理：查看 / 截止 / 重开 / 加名额（一个工具，`action` 传参）。"""
 
     name = "qq_button"
     description = (
-        "按钮账本：stats 查账（谁点了/剩多少名额/是否截止）｜close 截止｜reset 重开｜"
+        "按钮管理：stats 查看点击（谁点了/剩多少名额/是否截止）｜close 截止｜reset 重开｜"
         "extend 加名额或延时。target 定位按钮（活动名 / #编号 / 消息 id / 按钮 id），不唯一会列候选。"
     )
     parameters = {
@@ -87,7 +87,7 @@ class QQButtonTool(BaseTool):
         self.ctx = ctx if ctx is not None else getattr(self, "ctx", None)
 
     # ------------------------------------------------------------------ #
-    # 插件 / 账本 / 定位
+    # 插件 / 记录 / 定位
     # ------------------------------------------------------------------ #
     def _plugin(self, event=None):
         ctx = self.ctx
@@ -112,7 +112,7 @@ class QQButtonTool(BaseTool):
 
     @staticmethod
     def _sids(event) -> List[str]:
-        """会话 id 候选（发送端按**原始 openid** 记账；事件里是 `qq:gm:<openid>`）。"""
+        """会话 id 候选（发送端按**原始 openid** 记录；事件里是 `qq:gm:<openid>`）。"""
         out: List[str] = []
         session = getattr(event, "session", None)
         sid = str(getattr(session, "session_id", "") or "")
@@ -126,10 +126,10 @@ class QQButtonTool(BaseTool):
     def _locate(self, event, *, button_id: str = "", message_id: str = "",
                 label: str = "", scope: str = "session",
                 sid_prefix: str = "", ref: str = "") -> Tuple[Optional[Any], List[Any], str]:
-        """定位一本账。`scope=all` 时可跨会话（候选会带会话标签，便于区分）。"""
+        """定位一条记录。`scope=all` 时可跨会话（候选会带会话标签，便于区分）。"""
         plugin, store = self._store(event)
         if store is None:
-            return None, [], "按钮账本未启用（或插件未加载）。"
+            return None, [], "按钮管理未启用（或插件未加载）。"
         _scope = str(scope or "session").lower()
         for sid in self._sids(event):
             hit, cands = store.find(sid, button_id=button_id, message_id=message_id,
@@ -145,7 +145,7 @@ class QQButtonTool(BaseTool):
             if recent:
                 break
         if recent:
-            return None, recent, "当前会话下没找到匹配的按钮账本，这是最近的几条："
+            return None, recent, "当前会话下没找到匹配的按钮记录，这是最近的几条："
         if _scope == "all":
             _all = []
             try:
@@ -153,8 +153,8 @@ class QQButtonTool(BaseTool):
             except Exception:
                 _all = []
             if _all:
-                return None, _all, "当前会话没有；这是**其它会话**里的按钮账本（看方括号里的会话名）："
-        return None, [], "当前会话下没有按钮账本（这个会话还没发过带策略的按钮？）"
+                return None, _all, "当前会话没有；这是**其它会话**里的按钮记录（看方括号里的会话名）："
+        return None, [], "当前会话下没有按钮记录（这个会话还没发过带策略的按钮？）"
 
     @staticmethod
     def _candidate_text(cands: List[Any], head: str = "") -> str:
@@ -232,7 +232,7 @@ class QQButtonTool(BaseTool):
                sid_prefix="", ref="") -> str:
         plugin, store = self._store(event)
         if store is None:
-            return "查账失败：按钮账本未启用。"
+            return "查看失败：按钮管理未启用。"
         hit, cands, head = self._locate(event, button_id=button_id,
                                         message_id=message_id, label=label, scope=scope,
                 sid_prefix=sid_prefix)
@@ -308,7 +308,7 @@ class QQButtonTool(BaseTool):
                sid_prefix="", ref="") -> str:
         plugin, store = self._store(event)
         if store is None:
-            return "截止失败：按钮账本未启用。"
+            return "截止失败：按钮管理未启用。"
         hit, cands, head = self._locate(event, button_id=button_id,
                                         message_id=message_id, label=label, scope=scope,
                 sid_prefix=sid_prefix)
@@ -322,7 +322,7 @@ class QQButtonTool(BaseTool):
                sid_prefix="", ref="") -> str:
         plugin, store = self._store(event)
         if store is None:
-            return "重置失败：按钮账本未启用。"
+            return "重置失败：按钮管理未启用。"
         hit, cands, head = self._locate(event, button_id=button_id,
                                         message_id=message_id, label=label, scope=scope,
                 sid_prefix=sid_prefix)
@@ -336,7 +336,7 @@ class QQButtonTool(BaseTool):
                 scope="session", sid_prefix="", ref="") -> str:
         plugin, store = self._store(event)
         if store is None:
-            return "调整失败：按钮账本未启用。"
+            return "调整失败：按钮管理未启用。"
         hit, cands, head = self._locate(event, button_id=button_id,
                                         message_id=message_id, label=label, scope=scope,
                 sid_prefix=sid_prefix)

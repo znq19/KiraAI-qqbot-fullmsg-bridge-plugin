@@ -480,7 +480,7 @@ class ApiSendPatcher:
             pass
 
         # ★★ v1.6.32：按钮策略声明（标签属性 / JSON 里的 kirai）随载荷藏着，
-        #   在这里取出来登记成账本，**然后从载荷里删掉** —— 平台永远看不到它。
+        #   在这里取出来登记成记录，**然后从载荷里删掉** —— 平台永远看不到它。
         #   同时做一次深度兜底清理：任何残留的 kirai 键都不许进入出站报文。
         _policy_key = None
         if isinstance(keyboard, dict):

@@ -527,7 +527,7 @@ MARKDOWN_TAG_DESCRIPTION = (
     "<qqbot-cmd-input text=\"…\" show=\"…\" reference=\"false\"/>。"
 )
 #: 仅当 suggest_enabled 开时追加到 markdown 描述（<markdown suggest="A|B|C">）
-SUGGEST_HINT = "单聊可加 suggest=\"A|B|C\" 给建议回复（最多 3 条、每条 ≤20 字）。"
+SUGGEST_HINT = "单聊可加 suggest=\"A|B|C\" 给建议回复（最多 3 条、每条 ≤20 字）。只在最后一条消息的 <markdown> 上写才有效（写在前面会被后面的消息顶掉、用户看不到）。"
 #: 兼容旧引用（不再注册独立 <suggest> 标签）
 SUGGEST_TAG_DESCRIPTION = SUGGEST_HINT
 KEYBOARD_TAG_DESCRIPTION = (
@@ -538,11 +538,12 @@ KEYBOARD_TAG_DESCRIPTION = (
     "style（0 灰线框｜1 蓝线框｜3 白底红字｜4 蓝底白字）。"
     "★ 按钮类型：action.type=1 回调按钮（点击作为一条消息回到你，推荐）；"
     "action.type=0 跳转网页/小程序；action.type=2 指令按钮（插入 @bot data；enter=true 单聊点一下即发）。"
+    "★ JSON 示例：{\"content\":{\"rows\":[{\"buttons\":[{\"id\":\"btn1\",\"render_data\":{\"label\":\"按钮文字\",\"style\":1},\"action\":{\"type\":1,\"data\":\"回调内容\",\"permission\":{\"type\":2}}}]}]}}。"
     "permission.type：0 指定用户（specify_user_ids）｜1 仅管理员｜2 所有人；"
     "group_id：同组点一个其余变灰；modal：点前二次确认（≤40 字、无链接）。"
     "次数/时间限制写在 <keyboard> 属性：max、per、once=\"1\"、ttl（秒）、until（如 22:30）、"
     "cooldown、scope=\"all\"、label、deliver（all/last/off）、hard；不要用已废弃的 click_limit。"
-    "查账/管理用 qq_button。"
+    "查看点击情况或管理按钮用 qq_button。"
 )
 CARD_TAG_DESCRIPTION = (
     "<card title=\"…\" description=\"…\" url=\"https://…\" pic_url=\"https://…\" /> 或 "

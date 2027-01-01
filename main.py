@@ -850,7 +850,7 @@ class QQOfficialGroupBridge(BasePlugin):
         #   判据很保守：**名字等于我们自己的占位** 或 **uid 是哨兵** ⇒ 删；
         #   真人真名一律不动。
         self._purge_junk_identities()
-        # ---- 按钮策略账本（v1.6.32）----
+        # ---- 按钮策略记录（v1.6.32）----
         #: 按钮策略段（schema 的 section_button）；旧配置没有该段时退回 basic
         button = cfg.get("section_button") or {}
         if not isinstance(button, dict) or not button:
@@ -1353,7 +1353,7 @@ class QQOfficialGroupBridge(BasePlugin):
     # ------------------------------------------------------------------ #
     @staticmethod
     def _policy_sid(target_id: str) -> str:
-        """策略账本按**原始会话 id**（群/用户 openid）索引 —— 发送端与点击端一致。"""
+        """策略记录按**原始会话 id**（群/用户 openid）索引 —— 发送端与点击端一致。"""
         return str(target_id or "")
 
     def register_button_policy(self, target_id: str, spec: dict, payload: dict,
@@ -1367,7 +1367,7 @@ class QQOfficialGroupBridge(BasePlugin):
                 btn_ids = [str(b.get("id") or "")
                            for r in ((payload or {}).get("content") or {}).get("rows") or []
                            for b in (r.get("buttons") or []) if isinstance(r, dict)]
-            # ★ 会话标签（查账时用来**区分**是哪个群/哪次私聊）
+            # ★ 会话标签（查看时用来**区分**是哪个群/哪次私聊）
             _sess_label = ""
             try:
                 if is_group:
@@ -1378,8 +1378,8 @@ class QQOfficialGroupBridge(BasePlugin):
             except Exception:
                 _sess_label = ""
             # ★ 拿不到真名就**留空**（渲染时退回完整 openid）——
-            #   以前填"被截断的 id"，查账头部就变成 `[D593FBB0F182… · D593FBB0…]` 重复又混淆。
-            #   群名是**读时解析**的：事后拿到群名，查账会立刻显示（可回填）。
+            #   以前填"被截断的 id"，查看头部就变成 `[D593FBB0F182… · D593FBB0…]` 重复又混淆。
+            #   群名是**读时解析**的：事后拿到群名，查看会立刻显示（可回填）。
             pol = self.button_policies.register(
                 self._policy_sid(target_id), spec,
                 button_ids=[b for b in btn_ids if b],
@@ -1509,7 +1509,7 @@ class QQOfficialGroupBridge(BasePlugin):
     #
     # 背景：2.x 走"接管消息事件"那条路，学习器在里面；3.0 核心已自带全量群消息与真昵称，
     #       桥接不再接管 ⇒ **学习器没被调用** ⇒ 通讯录一直是空的 ⇒
-    #       按钮点击/查账只能显示「未知用户(<openid>)」（用户线上实测到）。
+    #       按钮点击/查看只能显示「未知用户(<openid>)」（用户线上实测到）。
     # 做法：在我们**本来就有的** `on_llm_request(event, …)` 里学 —— 这条钩子每次请求都会跑，
     #       `event.message.sender` 上有核心已经解析好的 user_id 与 nickname（与普通聊天同源）。
     #       另外顺手学 At 元素里的 pid→name（消息里 @ 到的人也能提前记住）。
@@ -1552,7 +1552,7 @@ class QQOfficialGroupBridge(BasePlugin):
                     and len(self._peer_learn_logged) < 5:
                 self._peer_learn_logged.add(learned[0][0])
                 logger.info("[QQBOT-BRIDGE] 已从消息里学到昵称：%s（uid %s…）——"
-                            "按钮点击/查账从此能显示真名", learned[0][1], learned[0][0][:12])
+                            "按钮点击/查看从此能显示真名", learned[0][1], learned[0][0][:12])
         except Exception as exc:                      # noqa: BLE001
             logger.debug("[QQBOT-BRIDGE] 学昵称失败（忽略）: %s", exc)
 
@@ -1707,7 +1707,7 @@ class QQOfficialGroupBridge(BasePlugin):
                 elif not getattr(self, "_policy_notice_warned", False):
                     self._policy_notice_warned = True
                     logger.debug("[QQBOT-BRIDGE] 截止通知未发出去（适配器未匹配/未就绪），"
-                                 "账本已标记，不重复尝试")
+                                 "记录已标记，不重复尝试")
             except Exception as exc:                 # noqa: BLE001
                 logger.debug("[QQBOT-BRIDGE] 截止通知发送失败（忽略）: %s", exc)
 
@@ -2096,7 +2096,7 @@ class QQOfficialGroupBridge(BasePlugin):
                     "blacklist_enabled": self.admin_blacklist,
                 }):
                     tool_set.add(cls(ctx=self.ctx))
-                # ---- 按钮策略「查账」工具（v1.6.32）----
+                # ---- 按钮策略「查看」工具（v1.6.32）----
                 #   ★ 2026-10-11：这里加"落地校验"——核心 ToolSet.add 对不认识的对象
                 #   是 `continue`（静默丢弃），线上就出现过"bot 说没有这个工具"。
                 #   所以加完必须**回查**，没进去就大声报警。
@@ -2118,12 +2118,12 @@ class QQOfficialGroupBridge(BasePlugin):
                         self._btn_tools_logged = True
                         if _missing:
                             logger.warning(
-                                "[QQBOT-BRIDGE] ⚠ 按钮查账工具**没能进模型**：%s"
+                                "[QQBOT-BRIDGE] ⚠ 按钮查看工具**没能进模型**：%s"
                                 "（多半是没继承 BaseTool 或 ToolSet 形状变了）——"
                                 "模型会说「手边没有那个工具」", _missing)
                         else:
                             logger.info(
-                                "[QQBOT-BRIDGE] 按钮查账工具已进模型：%s",
+                                "[QQBOT-BRIDGE] 按钮查看工具已进模型：%s",
                                 "、".join(c.name for c in _btn_cls))
         except Exception as exc:
             logger.debug("[QQBOT-BRIDGE] 注入 L1 工具失败: %s", exc)
@@ -4783,7 +4783,7 @@ class QQOfficialGroupBridge(BasePlugin):
                 logger.debug("[QQBOT-BRIDGE] 读取会话列表失败（%s）: %s", meth, exc)
                 continue
             return raw if isinstance(raw, list) else None
-        # ★ 两个接口都没有 ⇒ 数量为 0 的"静默空转"最难查（本次 rc1 对账就是这么发现的）
+        # ★ 两个接口都没有 ⇒ 数量为 0 的"静默空转"最难查（本次 rc1 核对就是这么发现的）
         #   ⇒ 打**一次性**告警：未来核心若再改接口名，日志里立刻看得见。
         if not getattr(self, "_session_api_warned", False):
             self._session_api_warned = True
