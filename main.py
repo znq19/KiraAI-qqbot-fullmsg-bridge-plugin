@@ -789,6 +789,8 @@ class QQOfficialGroupBridge(BasePlugin):
 
         # ---- v1.7.0：戳一戳 / 生命周期事件 / 官方特有能力 / 禁言感知 ----
         self.nudge_enabled = bool(basic.get("nudge_enabled", True))
+        #: 戳一戳触发的那一轮回复不挂被动 msg_id（走主动消息）⇒ QQ 不会自动 @ 戳你的人
+        self.nudge_reply_without_anchor = bool(basic.get("nudge_reply_without_anchor", True))
         _nts = str(basic.get("nudge_text_style", "onebot") or "onebot").strip().lower()
         self.nudge_text_style = _nts if _nts in ("onebot", "platform") else "onebot"
         self.nudge_onebot_raw = bool(basic.get("nudge_onebot_raw", True))
@@ -825,8 +827,6 @@ class QQOfficialGroupBridge(BasePlugin):
 
         proactive = cfg.get("section_proactive", {}) or {}
         self.proactive_enabled = bool(proactive.get("proactive_enabled", True))
-        #: 群聊回复不挂被动 msg_id（走主动消息）⇒ QQ 不会自动 @ 提问者
-        self.group_reply_without_anchor = bool(proactive.get("group_reply_without_anchor", False))
         try:
             self.proactive_min_interval = max(0.0, float(proactive.get("proactive_min_interval", 0)))
         except (TypeError, ValueError):
@@ -996,6 +996,8 @@ class QQOfficialGroupBridge(BasePlugin):
         self._dm_last_in: dict = {}
         #: 名字刷新时间戳：(adapter, uid) -> monotonic（防按钮连点刷接口）
         self._name_refresh_at: dict = {}
+        #: 戳一戳触发的会话（用于"该轮回复不挂引用锚点"）：(adapter, gid) -> 到期 monotonic
+        self._poke_turns: dict = {}
         #: 最近一次成员详情接口返回的角色（group_id, member_id, role）
         self._last_member_role = None
         #: 互动召回已用周期：(target, bucket) -> ts
@@ -2429,6 +2431,69 @@ class QQOfficialGroupBridge(BasePlugin):
         except Exception:
             pass
 
+    def _note_poke_turn(self, adapter_name: str, group_id: str) -> None:
+        """记录"这个群刚被戳了"（该轮回复可按 nudge_reply_without_anchor 走主动消息）。"""
+        try:
+            if not group_id:
+                return
+            self._poke_turns[(str(adapter_name or ""), str(group_id))] = time.monotonic() + 600.0
+            while len(self._poke_turns) > 512:
+                self._poke_turns.pop(next(iter(self._poke_turns)))
+        except Exception:
+            pass
+
+    def _clear_poke_turn(self, adapter_name: str, group_id: str) -> None:
+        try:
+            self._poke_turns.pop((str(adapter_name or ""), str(group_id)), None)
+        except Exception:
+            pass
+
+    def _poke_turn_active(self, adapter, target_id: str) -> bool:
+        try:
+            name = str(getattr(getattr(adapter, "info", None), "name", "") or "")
+            key = (name, str(target_id or ""))
+            until = float(self._poke_turns.get(key, 0.0) or 0.0)
+            if until <= 0:
+                return False
+            if time.monotonic() >= until:
+                self._poke_turns.pop(key, None)
+                return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_poke_notice(msg) -> bool:
+        try:
+            if not getattr(msg, "is_notice", False):
+                return False
+            raw = getattr(msg, "raw_message", None)
+            if isinstance(raw, dict) and raw.get("qqbot_nudge"):
+                return True
+            chain = getattr(msg, "chain", None) or []
+            text = "".join(str(getattr(e, "text", "") or "") for e in chain)
+            return text.startswith("[Poke ")
+        except Exception:
+            return False
+
+    def _mark_turn_poke(self, event) -> None:
+        """每轮 LLM 请求开始时：按触发消息是不是戳一戳，设置/清除该群"戳一戳轮次"标记。"""
+        try:
+            session = getattr(event, "session", None)
+            if session is None or str(getattr(session, "session_type", "")) != "gm":
+                return
+            msgs = getattr(event, "messages", None)
+            if not isinstance(msgs, (list, tuple)) or not msgs:
+                return          # 拿不到消息列表（旧版）→ 保留 apply 时设的标记
+            gid = str(getattr(session, "peer_id", "") or getattr(session, "session_id", "") or "")
+            aname = str(getattr(getattr(event, "adapter", None), "name", "") or "")
+            if gid and self._is_poke_notice(msgs[-1]):
+                self._note_poke_turn(aname, gid)
+            elif gid:
+                self._clear_poke_turn(aname, gid)
+        except Exception:
+            pass
+
     async def _send_no_anchor(self, adapter, target_id, is_group, original, chain,
                               *args, pass_is_group: bool = True, **kwargs):
         """群聊回复不挂被动 msg_id（按主动消息发送）⇒ QQ 不会自动 @ 提问者。
@@ -2444,7 +2509,9 @@ class QQOfficialGroupBridge(BasePlugin):
                 return await original(target_id, chain, is_group, *args, **kwargs)
             return await original(target_id, chain, *args, **kwargs)
 
-        if not is_group or not getattr(self, "group_reply_without_anchor", False):
+        if (not is_group
+                or not getattr(self, "nudge_reply_without_anchor", True)
+                or not self._poke_turn_active(adapter, target_id)):
             return await _call()
         holders = []
         try:
@@ -3079,6 +3146,12 @@ class QQOfficialGroupBridge(BasePlugin):
             adapter.publish(event)
         except Exception as exc:
             logger.warning("[QQBOT-BRIDGE] 发布戳一戳事件失败: %s", exc)
+        try:
+            if is_group and info.get("to_self"):
+                self._note_poke_turn(str(getattr(getattr(adapter, "info", None), "name", "") or name),
+                                     str(info.get("group_id") or ""))
+        except Exception:
+            pass
         return True
 
     async def _on_event(self, adapter, name: str, payload, kind: str, is_group: bool):
@@ -5984,6 +6057,11 @@ async def on_llm_request(self, event, request, tag_set, *_, **__):
     # ★ 顺手学昵称（3.0 上桥接不接管消息事件，这里是唯一能看到"谁来消息了"的地方）
     try:
         self._learn_peer_from_event(event)
+    except Exception:
+        pass
+    # ★ 按本轮触发消息标记/清除"戳一戳轮次"（决定回复要不要挂引用锚点）
+    try:
+        self._mark_turn_poke(event)
     except Exception:
         pass
     """ON_LLM_REQUEST：注入 L1 工具 + markdown/keyboard 标签 + 3.0 增量。

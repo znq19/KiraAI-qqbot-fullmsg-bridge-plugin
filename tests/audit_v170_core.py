@@ -418,10 +418,13 @@ async def test_mute_from_http_guard():
 
 
 async def test_group_reply_without_anchor():
-    print("\n[9] 群聊回复不挂引用锚点（避免 QQ 自动 @）")
+    print("\n[9] 戳一戳回复不挂引用锚点（nudge_reply_without_anchor，默认开）")
     adapter = S.make_adapter()
     plugin = S.make_plugin(adapter)
 
+    check("默认开启 nudge_reply_without_anchor", bool(plugin.nudge_reply_without_anchor) is True)
+
+    # ① 不是戳一戳触发的普通回复 → 照旧被动回复（不耗主动额度）
     adapter._group_reply_ids = {"G1": "RID1"}
     calls = []
 
@@ -429,14 +432,20 @@ async def test_group_reply_without_anchor():
         calls.append(adapter._group_reply_ids.get(target))
         return SimpleNamespace(ok=True, err="")
 
-    plugin.group_reply_without_anchor = True
+    res0 = await plugin._send_no_anchor(adapter, "G1", True, orig_ok, [])
+    check("普通回复：仍带 msg_id（被动回复，不耗额度）",
+          calls == ["RID1"] and res0.ok, str(calls))
+
+    # ② 戳一戳触发的这一轮 → 摘掉 reply id（主动消息，不带 msg_id → 无自动 @）
+    calls.clear()
+    plugin._note_poke_turn("qqo", "G1")
     res = await plugin._send_no_anchor(adapter, "G1", True, orig_ok, [])
-    check("打开后：发送时临时摘掉 reply id（按主动消息发，不带 msg_id）",
+    check("戳一戳轮次：发送时临时摘掉 reply id（主动消息）",
           calls == [None] and res.ok, str(calls))
     check("发送后还原 reply id（后续被动回复不受影响）",
           adapter._group_reply_ids.get("G1") == "RID1")
 
-    # 主动消息被拒 → 自动退回被动回复（消息不丢）
+    # ③ 主动消息被拒 → 自动退回被动回复（消息不丢）
     adapter._group_reply_ids = {"G2": "RID2"}
     calls2 = []
 
@@ -447,36 +456,62 @@ async def test_group_reply_without_anchor():
             return SimpleNamespace(ok=False, err="40034105 主动消息无权限")
         return SimpleNamespace(ok=True, err="")
 
+    plugin._note_poke_turn("qqo", "G2")
     res2 = await plugin._send_no_anchor(adapter, "G2", True, orig_reject, [])
     check("主动被拒 → 退回被动回复（第二次带 msg_id）",
           calls2 == [None, "RID2"] and res2.ok and adapter._group_reply_ids.get("G2") == "RID2",
           str(calls2))
 
-    # 默认关闭：不动 reply id
-    plugin.group_reply_without_anchor = False
-    adapter._group_reply_ids = {"G3": "RID3"}
+    # ④ 普通消息到达 → 清除戳一戳标记（后续回复恢复被动）
+    plugin._clear_poke_turn("qqo", "G1")
+    adapter._group_reply_ids = {"G1": "RID1"}
     calls3 = []
 
     async def orig_plain(target, chain, is_group, *a, **k):
         calls3.append(adapter._group_reply_ids.get(target))
         return SimpleNamespace(ok=True, err="")
 
-    await plugin._send_no_anchor(adapter, "G3", True, orig_plain, [])
-    check("默认关：仍按被动回复（带 msg_id）", calls3 == ["RID3"], str(calls3))
+    await plugin._send_no_anchor(adapter, "G1", True, orig_plain, [])
+    check("清除标记后恢复被动回复", calls3 == ["RID1"], str(calls3))
 
-    # 私聊不受影响（不碰 _direct_reply_ids）
-    plugin.group_reply_without_anchor = True
-    adapter._direct_reply_ids = {"U1": "DRID1"}
+    # ⑤ 开关关闭：戳一戳轮次也走被动回复
+    plugin.nudge_reply_without_anchor = False
+    plugin._note_poke_turn("qqo", "G1")
     calls4 = []
 
+    async def orig_off(target, chain, is_group, *a, **k):
+        calls4.append(adapter._group_reply_ids.get(target))
+        return SimpleNamespace(ok=True, err="")
+
+    await plugin._send_no_anchor(adapter, "G1", True, orig_off, [])
+    check("开关关：戳一戳轮次也走被动回复", calls4 == ["RID1"], str(calls4))
+
+    # ⑦ 每轮按触发消息标记（on_llm_request 调 _mark_turn_poke）
+    plugin._clear_poke_turn("qqo", "G1")
+    ev_poke = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
+    ev_poke.messages = [SimpleNamespace(is_notice=True,
+                                         raw_message={"qqbot_nudge": True}, chain=[])]
+    plugin._mark_turn_poke(ev_poke)
+    check("触发消息是戳一戳 → 标记本轮", plugin._poke_turn_active(adapter, "G1"))
+    ev_norm = FakeBatchEvent(adapter.info, sid="qqo:gm:G1")
+    ev_norm.messages = [SimpleNamespace(is_notice=False, raw_message=None, chain=[])]
+    plugin._mark_turn_poke(ev_norm)
+    check("下一轮普通消息 → 清除标记（后续回复恢复被动）",
+          not plugin._poke_turn_active(adapter, "G1"))
+
+    # ⑥ 私聊不受影响（不碰 _direct_reply_ids）
+    plugin.nudge_reply_without_anchor = True
+    adapter._direct_reply_ids = {"U1": "DRID1"}
+    calls5 = []
+
     async def orig_dm(target, chain, is_group, *a, **k):
-        calls4.append(adapter._direct_reply_ids.get(target))
+        calls5.append(adapter._direct_reply_ids.get(target))
         return SimpleNamespace(ok=True, err="")
 
     await plugin._send_no_anchor(adapter, "U1", False, orig_dm, [])
     check("私聊不适用（_direct_reply_ids 原样保留）",
-          calls4 == ["DRID1"] and adapter._direct_reply_ids.get("U1") == "DRID1",
-          str(calls4))
+          calls5 == ["DRID1"] and adapter._direct_reply_ids.get("U1") == "DRID1",
+          str(calls5))
     if hasattr(plugin, "terminate"):
         await plugin.terminate()
 
