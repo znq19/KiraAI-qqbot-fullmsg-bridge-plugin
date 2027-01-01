@@ -547,6 +547,6 @@ KEYBOARD_TAG_DESCRIPTION = (
 CARD_TAG_DESCRIPTION = (
     "<card title=\"…\" description=\"…\" url=\"https://…\" pic_url=\"https://…\" /> 或 "
     "<card>{JSON}</card>：图文卡片（独立消息类型，同条 <msg> 不要再混 <text>/<markdown>）。"
-    "标题 1-50 字、描述 1-200 字、url/pic_url 必须 https 且真实可访问（不要编造图片地址），"
-    "无图可省 pic_url。"
+    "标题 1-50 字、描述 1-200 字、url 与 pic_url 都必填且必须 https、真实可访问"
+    "（不要编造图片地址，编的地址平台会转存失败）。"
 )
